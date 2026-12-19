@@ -237,6 +237,12 @@ impl App {
                 && menu.integration.is_none()
                 && menu.permissions.is_none()
             {
+                #[cfg(target_os = "windows")]
+                if menu.hidden && targets(&self.list, &self.sessions).is_empty() {
+                    menu.focus(false);
+                    c.request_repaint();
+                    continue;
+                }
                 self.quick.open = true;
                 self.quick.focus = true;
             } else {
@@ -378,6 +384,8 @@ impl App {
             .with_fullsize_content_view(true)
             .with_titlebar_shown(false)
             .with_window_level(WindowLevel::AlwaysOnTop);
+        #[cfg(target_os = "windows")]
+        let builder = builder.with_decorations(false).with_taskbar(false);
         c.show_viewport_immediate(
             ViewportId::from_hash_of("quick-query"),
             builder,

@@ -5,7 +5,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-#[cfg(not(any(test, feature = "mirror")))]
+#[cfg(all(target_os = "macos", not(any(test, feature = "mirror"))))]
 const SERVICE: &str = "local.oce.database";
 
 fn read_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
@@ -25,8 +25,9 @@ fn read_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     }
 }
 // Explicit one-time cleanup only. Never read or write passwords in Keychain.
+#[cfg(target_os = "macos")]
 pub fn clear_legacy_keychain() -> Result<()> {
-    #[cfg(not(any(test, feature = "mirror")))]
+    #[cfg(all(target_os = "macos", not(any(test, feature = "mirror"))))]
     {
         use security_framework::item::{ItemClass, ItemSearchOptions};
         match ItemSearchOptions::new()
@@ -137,9 +138,29 @@ impl Profile {
 pub(crate) fn file() -> PathBuf {
     #[cfg(any(test, feature = "mirror"))]
     return PathBuf::from(".tools/sandbox/profiles.json");
-    #[cfg(not(any(test, feature = "mirror")))]
-    PathBuf::from(std::env::var_os("HOME").unwrap())
-        .join("Library/Application Support/OCE/profiles.json")
+    #[cfg(all(target_os = "macos", not(any(test, feature = "mirror"))))]
+    return PathBuf::from(std::env::var_os("HOME").unwrap())
+        .join("Library/Application Support/OCE/profiles.json");
+    #[cfg(all(target_os = "windows", not(any(test, feature = "mirror"))))]
+    return PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("missing LOCALAPPDATA"))
+        .join("OCE/profiles.json");
+}
+pub(crate) fn create_dir(dir: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(dir)?;
+    Ok(())
+}
+pub(crate) fn private_dir(dir: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    create_dir(dir)?;
+    #[cfg(target_os = "windows")]
+    crate::windows::private_dir(dir)?;
+    Ok(())
 }
 pub fn load() -> Result<Vec<Profile>> {
     if !file().try_exists()? {
@@ -163,12 +184,8 @@ fn persist(list: &mut Vec<Profile>, p: &Profile, delete: bool, f: PathBuf) -> Re
     if let Some(i) = index {
         next.remove(i);
     }
-    use std::os::unix::fs::DirBuilderExt;
     let dir = f.parent().unwrap();
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
+    private_dir(dir)?;
     ensure!(!dir.is_symlink(), "配置目录不能是符号链接");
     if !delete {
         p.validate()?;
@@ -277,6 +294,8 @@ fn clear_directory(dir: &std::path::Path) -> Result<()> {
     if !dir.try_exists()? {
         return Ok(());
     }
+    #[cfg(target_os = "windows")]
+    private_dir(dir)?;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -349,6 +368,20 @@ pub fn load_theme() -> Option<eframe::egui::Theme> {
         _ => None,
     }
 }
+#[cfg(target_os = "windows")]
+pub fn save_theme(theme: eframe::egui::Theme) -> Result<()> {
+    let path = file().with_file_name("theme");
+    private_dir(path.parent().unwrap())?;
+    atomic_write(
+        &path,
+        if theme == eframe::egui::Theme::Dark {
+            b"dark"
+        } else {
+            b"light"
+        },
+    )
+}
+#[cfg(target_os = "macos")]
 pub fn save_theme(theme: eframe::egui::Theme) -> Result<()> {
     use std::{io::Write, os::unix::fs::OpenOptionsExt};
     let path = file().with_file_name("theme");
@@ -370,6 +403,7 @@ pub fn save_theme(theme: eframe::egui::Theme) -> Result<()> {
 
 #[test]
 fn remembered_password_survives_without_keychain() -> Result<()> {
+    #[cfg(target_os = "macos")]
     use std::os::unix::fs::PermissionsExt;
     let mut p = Postgres.new_profile();
     let dir = std::env::temp_dir().join(format!("oce-local-{}", p.id));
@@ -404,6 +438,9 @@ fn remembered_password_survives_without_keychain() -> Result<()> {
     cluster.cluster.extra[0].port += 1;
     assert!(cluster.unlock_in(&dir).is_err());
     for file in [&path, &dir.join("password.key")] {
+        #[cfg(target_os = "windows")]
+        crate::windows::verify(&fs::File::open(file)?)?;
+        #[cfg(target_os = "macos")]
         assert_eq!(fs::metadata(file)?.permissions().mode() & 0o777, 0o600);
     }
     clear_directory(&dir)?;
@@ -420,20 +457,28 @@ pub fn set_menu_enabled(enabled: bool) -> Result<()> {
             fs::remove_file(path)?;
         }
     } else {
-        fs::create_dir_all(path.parent().unwrap())?;
+        private_dir(path.parent().unwrap())?;
         fs::File::create_new(path)?;
     }
     Ok(())
 }
 
+pub(crate) fn new_file(path: &Path) -> Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(target_os = "windows")]
+    options.read(true);
+    Ok(options.write(true).create_new(true).open(path)?)
+}
+
 pub(crate) fn atomic_write(f: &Path, data: &[u8]) -> Result<()> {
     let temp = f.with_extension(format!("{}.tmp", std::process::id()));
-    use std::{io::Write, os::unix::fs::OpenOptionsExt};
-    let mut output = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp)?;
+    use std::io::Write;
+    let mut output = new_file(&temp)?;
     let save = (|| -> Result<()> {
         output.write_all(data)?;
         output.sync_all()?;
@@ -455,7 +500,7 @@ pub fn load_shortcut() -> Option<crate::shortcut::Shortcut> {
 pub fn save_shortcut(value: crate::shortcut::Shortcut) -> Result<()> {
     let path = file().with_file_name("shortcut.json");
     let dir = path.parent().unwrap();
-    fs::create_dir_all(dir)?;
+    private_dir(dir)?;
     ensure!(!dir.is_symlink(), "配置目录不能是符号链接");
     atomic_write(&path, &serde_json::to_vec(&value)?)
 }

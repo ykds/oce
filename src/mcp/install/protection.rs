@@ -86,6 +86,10 @@ impl Guard {
             .dir
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("目录编码不支持"))?;
+        #[cfg(target_os = "windows")]
+        let normalized = dir.replace('\\', "/");
+        #[cfg(target_os = "windows")]
+        let dir = normalized.as_str();
         ensure!(
             !dir.contains(['*', '?', '[', ']', '(', ')', '{', '}', '\\', '\n', '\r']),
             "目录含权限规则特殊字符"
@@ -161,10 +165,11 @@ impl Guard {
         let (output, _) = self.edit(&raw, &mut owned, remove)?;
         if output != raw {
             for dir in [&self.dir as &Path, self.file.parent().unwrap()] {
-                fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(dir)?;
+                if dir == self.dir {
+                    crate::config::private_dir(dir)?;
+                } else {
+                    crate::config::create_dir(dir)?;
+                }
                 ensure!(!dir.is_symlink(), "配置目录为符号链接，请手动管理");
             }
             ensure!(read(&self.file)? == raw, "配置已变更，请重新检测");

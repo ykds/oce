@@ -159,7 +159,11 @@ pub fn execute_button(ui: &mut Ui) -> bool {
     p.text(
         key.center() - vec2(8., 0.),
         Align2::CENTER_CENTER,
-        "⌘",
+        if cfg!(target_os = "windows") {
+            "Ctrl"
+        } else {
+            "⌘"
+        },
         FontId::proportional(12.),
         Color32::WHITE,
     );

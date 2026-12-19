@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{Read, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
 };
 use zeroize::Zeroizing;
@@ -32,25 +31,43 @@ fn key(dir: &Path, create: bool) -> Result<LessSafeKey> {
     let mut material = Zeroizing::new([0u8; 32]);
     if create && !path.try_exists()? {
         random(&mut material[..])?;
-        let mut out = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&path)?;
+        let mut out = crate::config::new_file(&path)?;
+        #[cfg(target_os = "windows")]
+        if let Err(error) = crate::windows::verify(&out) {
+            drop(out);
+            fs::remove_file(&path)?;
+            return Err(error);
+        }
         if let Err(e) = out.write_all(&material[..]).and_then(|_| out.sync_all()) {
             let _ = fs::remove_file(&path);
             return Err(e.into());
         }
     } else {
+        #[cfg(target_os = "windows")]
+        let mut input = {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_FLAG_OPEN_REPARSE_POINT prevents following a substituted key.
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(0x00200000)
+                .open(path)?;
+            crate::windows::verify(&file)?;
+            file
+        };
+        #[cfg(target_os = "macos")]
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        #[cfg(target_os = "macos")]
         let mut input = fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)?;
         let meta = input.metadata()?;
         ensure!(
-            meta.is_file() && meta.len() == 32 && meta.permissions().mode() & 0o077 == 0,
+            meta.is_file() && meta.len() == 32,
             "本地密钥格式或文件权限异常"
         );
+        #[cfg(target_os = "macos")]
+        ensure!(meta.permissions().mode() & 0o077 == 0, "本地密钥权限异常");
         input.read_exact(&mut material[..])?;
     }
     Ok(LessSafeKey::new(

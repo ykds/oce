@@ -4,7 +4,7 @@
 
 # OCE
 
-OCE 是为 Apple Silicon Mac 开发的数据库桌面客户端，使用 Rust、egui 和 wgpu 构建。你可以在工作台浏览表、编辑查询和查看结果，也可以在其他应用里按 **⌃⌥⌘J** 唤起快捷窗口，直接查询已连接的数据库。
+OCE 是一款数据库桌面客户端，使用 Rust、egui 和 wgpu 构建。你可以在工作台浏览表、编辑查询和查看结果，也可以在其他应用里按 **⌃⌥⌘J** 唤起快捷窗口，直接查询已连接的数据库。
 
 [从源码构建](#从源码构建) · [第一次查询](#第一次查询) · [快捷查询](#快捷查询和后台运行) · [收藏查询](#收藏查询) · [结果编辑](#结果编辑) · [MCP](#mcp-查询与写入) · [使用边界](#使用边界) · [构建与验收](#构建与验收)
 
@@ -16,6 +16,8 @@ OCE 是为 Apple Silicon Mac 开发的数据库桌面客户端，使用 Rust、e
 | <img src="assets/td.png" width="18" alt=""> TDengine | taosAdapter WebSocket / REST | 查询时序数据，浏览表结构 |
 
 ## 从源码构建
+
+Windows x64 适配待原生验收。按 [Windows 构建与验收](WINDOWS.md) 准备 MSVC 环境后，运行 `packaging\windows.cmd`。Windows 默认全局快捷键为 **Ctrl+Alt+J**。下文的菜单栏、快捷键符号、配置目录和打包操作以 macOS 为准。
 
 当前验证平台为 **macOS · Apple Silicon**。请先安装 Xcode Command Line Tools 和支持 Rust 2024 的稳定版 Rust 工具链。首次构建需要下载 Cargo 依赖。
 

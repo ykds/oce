@@ -7,7 +7,6 @@ use anyhow::{Result, bail, ensure};
 pub use protection::{Coverage, Guard, GuardStatus};
 use std::{
     fs,
-    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
 };
 use toml_edit::{Array, DocumentMut, Item, Table, value};
@@ -74,7 +73,15 @@ fn command_status(cmd: &str, exe: &Path, disabled: bool) -> Status {
         } else {
             Status::Installed
         }
-    } else if old.is_absolute()
+    } else if cfg!(target_os = "windows")
+        && old.is_absolute()
+        && old
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("oce.exe"))
+    {
+        Status::Moved(cmd.to_owned())
+    } else if cfg!(target_os = "macos")
+        && old.is_absolute()
         && old.ends_with("Contents/MacOS/oce")
         && old
             .ancestors()
@@ -179,10 +186,7 @@ impl Registration {
             inspect(self.agent, &output, &self.exe)? == expected,
             "配置验证失败，未写入"
         );
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(self.file.parent().unwrap())?;
+        crate::config::create_dir(self.file.parent().unwrap())?;
         ensure!(read(&self.file)? == original, "配置已变更，请重新打开设置");
         crate::config::atomic_write(&self.file, output.as_bytes())?;
         self.state = expected;
@@ -221,7 +225,11 @@ mod tests {
             Registration::at(
                 Agent::Codex,
                 path.clone(),
-                PathBuf::from(format!("/Applications/{app}.app/Contents/MacOS/oce")),
+                if cfg!(target_os = "windows") {
+                    PathBuf::from(format!("C:/中文 工具/{app}/oce.exe"))
+                } else {
+                    PathBuf::from(format!("/Applications/{app}.app/Contents/MacOS/oce"))
+                },
             )
         };
         let mut current = at("OCE")?;

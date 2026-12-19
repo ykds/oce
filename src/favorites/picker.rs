@@ -66,7 +66,11 @@ impl Picker {
         } else if t.edit.dirty() || t.edit.busy() {
             "请先处理结果区的修改"
         } else {
-            "选择本库收藏查询  ⌘P"
+            if cfg!(target_os = "windows") {
+                "选择本库收藏查询  Ctrl+P"
+            } else {
+                "选择本库收藏查询  ⌘P"
+            }
         };
         let click = r.on_hover_text(reason).clicked();
         if !self.open

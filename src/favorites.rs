@@ -169,9 +169,17 @@ impl Library {
         }
 
         if r.on_hover_text(if saved {
-            "更新收藏  ⌘S"
+            if cfg!(target_os = "windows") {
+                "更新收藏  Ctrl+S"
+            } else {
+                "更新收藏  ⌘S"
+            }
         } else {
-            "收藏查询  ⌘S"
+            if cfg!(target_os = "windows") {
+                "收藏查询  Ctrl+S"
+            } else {
+                "收藏查询  ⌘S"
+            }
         })
         .clicked()
         {
@@ -441,7 +449,15 @@ impl App {
             return;
         }
         let Some(active) = &self.active else {
-            if !lib.items.is_empty() && ui.button("搜索收藏查询    ⌘ P").clicked() {
+            if !lib.items.is_empty()
+                && ui
+                    .button(if cfg!(target_os = "windows") {
+                        "搜索收藏查询    Ctrl+P"
+                    } else {
+                        "搜索收藏查询    ⌘ P"
+                    })
+                    .clicked()
+            {
                 lib.show(Dialog::Search);
             }
             return;
@@ -480,7 +496,11 @@ impl App {
                 lib.collapsed = !lib.collapsed;
             }
             if ui
-                .small_button("⌘ P")
+                .small_button(if cfg!(target_os = "windows") {
+                    "Ctrl+P"
+                } else {
+                    "⌘ P"
+                })
                 .on_hover_text("搜索全部连接的收藏")
                 .clicked()
             {
@@ -636,7 +656,11 @@ impl App {
                         .collect();
                     if hits.is_empty() {
                         ui.weak(if lib.items.is_empty() {
-                            "还没有收藏。在查询标签中按 ⌘S 保存。"
+                            if cfg!(target_os = "windows") {
+                                "还没有收藏。在查询标签中按 Ctrl+S 保存。"
+                            } else {
+                                "还没有收藏。在查询标签中按 ⌘S 保存。"
+                            }
                         } else {
                             "没有匹配的收藏"
                         });

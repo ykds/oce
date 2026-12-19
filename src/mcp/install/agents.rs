@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(target_os = "macos")]
 use std::os::unix::fs::PermissionsExt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,9 +76,7 @@ impl Agent {
                     ))
                 }
             }
-            ClaudeDesktop => {
-                home.join("Library/Application Support/Claude/claude_desktop_config.json")
-            }
+            ClaudeDesktop => support(home).join("Claude/claude_desktop_config.json"),
             AgyCli => home.join(".gemini/config/mcp_config.json"),
             OpenCode => {
                 let base = custom("XDG_CONFIG_HOME", ".config").join("opencode");
@@ -90,9 +89,16 @@ impl Agent {
             }
             Cursor => home.join(".cursor/mcp.json"),
             Gemini => home.join(".gemini/settings.json"),
-            VSCode => home.join("Library/Application Support/Code/User/mcp.json"),
+            VSCode => support(home).join("Code/User/mcp.json"),
         }
     }
+}
+
+fn support(home: &Path) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    return Agent::custom(home, "APPDATA", "AppData/Roaming");
+    #[cfg(target_os = "macos")]
+    return home.join("Library/Application Support");
 }
 
 pub struct Target {
@@ -144,7 +150,11 @@ pub fn scan() -> Result<Vec<Target>> {
 }
 
 fn scan_at(home: PathBuf, exe: PathBuf) -> Vec<Target> {
-    let mut apps = vec![home.join("Applications")];
+    let apps = if cfg!(any(test, feature = "mirror")) {
+        vec![home.join("Applications")]
+    } else {
+        vec![home.join("Applications"), PathBuf::from("/Applications")]
+    };
     let mut bins: Vec<_> = [
         ".local/bin",
         ".bun/bin",
@@ -156,7 +166,14 @@ fn scan_at(home: PathBuf, exe: PathBuf) -> Vec<Target> {
     .map(|dir| home.join(dir))
     .collect();
     if !cfg!(any(test, feature = "mirror")) {
-        apps.push("/Applications".into());
+        #[cfg(target_os = "windows")]
+        {
+            bins.push(support(&home).join("npm"));
+            bins.push(
+                Agent::custom(&home, "LOCALAPPDATA", "AppData/Local").join("Microsoft/WindowsApps"),
+            );
+        }
+        #[cfg(target_os = "macos")]
         bins.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].map(PathBuf::from));
         bins.extend(
             std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
@@ -176,16 +193,23 @@ fn scan_at(home: PathBuf, exe: PathBuf) -> Vec<Target> {
     ALL.into_iter()
         .map(|agent| {
             let (names, commands) = agent.executables();
-            let detected = apps.iter().any(|d| {
-                names
-                    .iter()
-                    .any(|name| d.join(format!("{name}.app/Contents/Info.plist")).is_file())
-            }) || bins.iter().any(|d| {
-                commands.iter().any(|cmd| {
-                    fs::metadata(d.join(cmd))
-                        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            let detected = cfg!(target_os = "macos")
+                && apps.iter().any(|d| {
+                    names
+                        .iter()
+                        .any(|name| d.join(format!("{name}.app/Contents/Info.plist")).is_file())
                 })
-            });
+                || bins.iter().any(|d| {
+                    commands.iter().any(|cmd| {
+                        #[cfg(target_os = "windows")]
+                        return ["exe", "cmd", "bat", "ps1"]
+                            .iter()
+                            .any(|ext| d.join(cmd).with_extension(ext).is_file());
+                        #[cfg(target_os = "macos")]
+                        fs::metadata(d.join(cmd))
+                            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                    })
+                });
             let file = agent.config(&home);
             let registration = Registration::at(agent, file.clone(), exe.clone());
             Target {
@@ -220,6 +244,7 @@ mod tests {
             let file = home.join(path);
             fs::create_dir_all(file.parent().unwrap())?;
             fs::write(&file, "")?;
+            #[cfg(target_os = "macos")]
             fs::set_permissions(&file, fs::Permissions::from_mode(0o700))?;
         }
         let rows = scan();
@@ -231,7 +256,11 @@ mod tests {
         assert!(!rows[2].can_share());
         fs::rename(
             home.join(".local/bin/antigravity"),
-            home.join(".local/bin/agy"),
+            home.join(if cfg!(target_os = "windows") {
+                ".local/bin/agy.cmd"
+            } else {
+                ".local/bin/agy"
+            }),
         )?;
         assert!(scan()[2].detected);
         assert!(scan()[2].can_share());

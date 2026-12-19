@@ -1,6 +1,33 @@
 use super::*;
 
-#[cfg(not(any(test, feature = "mirror")))]
+#[cfg(all(target_os = "windows", not(any(test, feature = "mirror"))))]
+fn trash_app() -> anyhow::Result<()> {
+    use std::os::windows::process::CommandExt;
+    let exe = std::env::current_exe()?;
+    anyhow::ensure!(
+        exe.file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("oce.exe")),
+        "请从 oce.exe 启动卸载"
+    );
+    let system =
+        std::env::var_os("SystemRoot").ok_or_else(|| anyhow::anyhow!("找不到 Windows 系统目录"))?;
+    // The executable stays locked until we exit. Keep its path out of the script text.
+    std::process::Command::new(
+        std::path::PathBuf::from(system).join("System32/WindowsPowerShell/v1.0/powershell.exe"),
+    )
+    .creation_flags(0x08000000)
+    .env("OCE_REMOVE_PATH", exe)
+    .env("OCE_REMOVE_PID", std::process::id().to_string())
+    .args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        include_str!("windows/recycle.ps1"),
+    ])
+    .spawn()?;
+    Ok(())
+}
+#[cfg(all(target_os = "macos", not(any(test, feature = "mirror"))))]
 fn trash_app() -> anyhow::Result<()> {
     use objc2_foundation::{NSFileManager, NSString, NSURL};
     let exe = std::env::current_exe()?;
@@ -81,7 +108,7 @@ impl App {
                                 .size(20.),
                         );
                         ui.label(
-                            RichText::new("应用将移到废纸篓，数据库中的数据会保留。")
+                            RichText::new(if cfg!(target_os="windows") {"退出后尝试将当前 oce.exe 移入回收站。其他副本共享的配置也会被清除，数据库数据保留。"} else {"应用将移到废纸篓，数据库中的数据会保留。"})
                                 .color(brand::muted(ui))
                                 .size(13.),
                         );
@@ -106,7 +133,7 @@ impl App {
                             format!("{} 份连接配置", self.list.len())
                         };
                         ui.label(format!(
-                            "{configs}、收藏查询、保存的密码、外观和菜单栏设置。"
+                            "{configs}、收藏查询、保存的密码、外观和图标设置。"
                         ));
                         if !dialog.keep_registration {
                             ui.label("同时移除此副本的 MCP 注册及 OCE 添加的目录保护规则。");
@@ -196,8 +223,7 @@ impl App {
                 }
                 Err(e) => {
                     dialog.focused = false;
-                    dialog.error =
-                        format!("本地数据已清理。无法移到废纸篓，请退出后手动移除应用。{e}");
+                    dialog.error = format!("本地数据已清理。请退出后手动移除应用。{e}");
                 }
             }
         } else if modal.inner == Some(false) || modal.should_close() {

@@ -14,19 +14,24 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     fs,
-    os::unix::fs::{FileTypeExt, PermissionsExt},
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{UnixListener, UnixStream},
     runtime::Runtime,
     sync::oneshot,
     time::timeout,
 };
 const MAX_INPUT: usize = 65536;
 const MAX_OUTPUT: usize = 512 * 1024;
+#[cfg(target_os = "macos")]
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+#[cfg(target_os = "macos")]
+use tokio::net::UnixListener;
+#[cfg(target_os = "windows")]
+mod pipe;
+#[cfg(target_os = "macos")]
 fn path() -> std::path::PathBuf {
     config::file()
         .parent()
@@ -73,6 +78,7 @@ impl Bridge {
         self.registry.lock().unwrap().clear();
         if let Some(task) = self.server.take() {
             task.abort();
+            #[cfg(target_os = "macos")]
             let _ = fs::remove_file(path());
         }
     }
@@ -92,27 +98,45 @@ impl Bridge {
             .collect::<String>();
         if self.server.is_none() {
             let _enter = rt.enter();
-            let addr = path();
-            if let Ok(meta) = fs::symlink_metadata(&addr) {
-                ensure!(meta.file_type().is_socket(), "MCP 地址已占用");
-                match std::os::unix::net::UnixStream::connect(&addr) {
-                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
-                        fs::remove_file(&addr)?
-                    }
-                    _ => bail!("另一个 OCE 实例已启用 MCP"),
-                }
-            }
-            let listener = UnixListener::bind(&addr)?;
-            fs::set_permissions(&addr, fs::Permissions::from_mode(0o600))?;
             let registry = self.registry.clone();
             let policy = self.policy.clone();
+            #[cfg(target_os = "macos")]
+            let listener = {
+                let addr = path();
+                if let Ok(meta) = fs::symlink_metadata(&addr) {
+                    ensure!(meta.file_type().is_socket(), "MCP 地址已占用");
+                    match std::os::unix::net::UnixStream::connect(&addr) {
+                        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                            fs::remove_file(&addr)?
+                        }
+                        _ => bail!("另一个 OCE 实例已启用 MCP"),
+                    }
+                }
+                let listener = UnixListener::bind(&addr)?;
+                fs::set_permissions(&addr, fs::Permissions::from_mode(0o600))?;
+                listener
+            };
+            #[cfg(target_os = "windows")]
+            let mut listener = pipe::Listener::bind()?;
             self.server = Some(rt.spawn(async move {
                 let permits = Arc::new(tokio::sync::Semaphore::new(8));
-                while let Ok((stream, _)) = listener.accept().await {
-                    if stream.peer_cred().map(|c| c.uid()).ok() != Some(unsafe { libc::geteuid() })
-                    {
-                        continue;
-                    }
+                loop {
+                    #[cfg(target_os = "macos")]
+                    let stream = {
+                        let Ok((stream, _)) = listener.accept().await else {
+                            break;
+                        };
+                        if stream.peer_cred().map(|c| c.uid()).ok()
+                            != Some(unsafe { libc::geteuid() })
+                        {
+                            continue;
+                        }
+                        stream
+                    };
+                    #[cfg(target_os = "windows")]
+                    let Ok(stream) = listener.accept().await else {
+                        break;
+                    };
                     let Ok(slot) = permits.clone().try_acquire_owned() else {
                         continue;
                     };
@@ -311,8 +335,29 @@ async fn call(registry: Registry, args: Value, policy: Policy) -> Result<Value> 
     }
     rx.await.map_err(|_| anyhow::anyhow!("已取消共享"))?
 }
-async fn serve(mut stream: UnixStream, registry: Registry, policy: Policy) -> Result<()> {
+#[cfg(any(target_os = "windows", test))]
+// Named pipes cannot half-close like Unix streams. Bound the length before allocating.
+async fn read_frame(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let size = stream.read_u32().await? as usize;
+    ensure!(size <= limit, "MCP 消息过大");
+    let mut data = vec![0; size];
+    stream.read_exact(&mut data).await?;
+    Ok(data)
+}
+
+async fn serve(
+    mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    registry: Registry,
+    policy: Policy,
+) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    let buf = read_frame(&mut stream, MAX_INPUT).await?;
+    #[cfg(target_os = "macos")]
     let mut buf = Vec::new();
+    #[cfg(target_os = "macos")]
     (&mut stream)
         .take(MAX_INPUT as u64 + 1)
         .read_to_end(&mut buf)
@@ -323,19 +368,38 @@ async fn serve(mut stream: UnixStream, registry: Registry, policy: Policy) -> Re
         Err(e) => json!({"error":e.to_string()}),
     };
     let data = serde_json::to_vec(&result)?;
-    if data.len() > MAX_OUTPUT {
-        stream
-            .write_all("{\"error\":\"结果超过 512 KiB，请减少字段或条数\"}".as_bytes())
-            .await?
+    let payload = if data.len() > MAX_OUTPUT {
+        r#"{"error":"结果超过 512 KiB，请减少字段或条数"}"#.as_bytes()
     } else {
-        stream.write_all(&data).await?
-    }
+        &data
+    };
+    #[cfg(target_os = "windows")]
+    stream.write_u32(payload.len() as u32).await?;
+    stream.write_all(payload).await?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pipe_frames_check_bounds_and_truncation() -> Result<()> {
+        for (size, bytes, ok) in [
+            (4u32, b"data".as_slice(), true),
+            (4, b"dat", false),
+            (5, b"extra", false),
+            (u32::MAX, b"", false),
+        ] {
+            let input = [size.to_be_bytes().as_slice(), bytes].concat();
+            let result = read_frame(&mut input.as_slice(), 4).await;
+            assert_eq!(result.is_ok(), ok);
+            if ok {
+                assert_eq!(result?, bytes);
+            }
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn aliases_resolve_only_unambiguous_live_grants() {

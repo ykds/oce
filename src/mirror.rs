@@ -116,7 +116,7 @@ impl Bridge {
                     ctrl: true,
                     shift: letter == "9",
                     alt: true,
-                    mac_cmd: true,
+                    mac_cmd: cfg!(target_os = "macos"),
                     command: true,
                     ..Default::default()
                 };
@@ -170,6 +170,10 @@ impl Bridge {
             if cmd == "quit" {
                 exit.approve(c);
             }
+            #[cfg(target_os = "windows")]
+            if cmd == "close-window" {
+                assert_eq!(unsafe { oce_test(18) }, 1);
+            }
             #[cfg(target_os = "macos")]
             if cmd == "close-window" {
                 let window = super::brand::native_window().unwrap();
@@ -184,7 +188,7 @@ impl Bridge {
             } else if matches!(cmd.as_str(), "save-query" | "save-as" | "find-query") {
                 let modifiers = Modifiers {
                     command: true,
-                    mac_cmd: true,
+                    mac_cmd: cfg!(target_os = "macos"),
                     shift: cmd == "save-as",
                     ..Default::default()
                 };

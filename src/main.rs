@@ -1,6 +1,9 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod auth;
 mod edit;
 mod favorites;
+#[cfg(target_os = "windows")]
+mod windows;
 
 use auth::Failure;
 mod brand;
@@ -38,6 +41,11 @@ fn main() -> eframe::Result {
             std::process::exit(1)
         }
         return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    if let Err(error) = config::private_dir(config::file().parent().unwrap()) {
+        windows::alert(&format!("无法保护 OCE 数据目录，已停止启动。{error}"));
+        std::process::exit(1);
     }
     let mut opts = eframe::NativeOptions {
         // eframe chooses alpha support for every Metal surface from the root viewport.
@@ -374,13 +382,18 @@ impl App {
             apply_theme(c, Theme::Dark)
         }
         let mut f = FontDefinitions::default();
-        if let Ok(bytes) = std::fs::read("/System/Library/Fonts/Menlo.ttc") {
+        #[cfg(target_os = "macos")]
+        let font = std::path::PathBuf::from("/System/Library/Fonts/Menlo.ttc");
+        #[cfg(target_os = "windows")]
+        let font = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or_default())
+            .join("Fonts/consola.ttf");
+        if let Ok(bytes) = std::fs::read(font) {
             f.font_data
-                .insert("menlo".into(), FontData::from_owned(bytes).into());
+                .insert("system-mono".into(), FontData::from_owned(bytes).into());
             f.families
                 .get_mut(&FontFamily::Monospace)
                 .unwrap()
-                .insert(0, "menlo".into());
+                .insert(0, "system-mono".into());
         }
         let noto = FontData::from_static(include_bytes!("../assets/NotoSansSC-Regular.ttf")).tweak(
             FontTweak {
@@ -669,6 +682,7 @@ impl App {
                     });
                 }
                 ui.separator();
+                #[cfg(target_os = "macos")]
                 if self.clear_legacy {
                     ui.strong("清除旧版 OCE 在钥匙串中保存的所有密码？");
                     ui.label("此操作无法撤销，不影响新版的本地密码。macOS 可能要求授权。");
@@ -730,6 +744,7 @@ impl App {
                             self.delete = true
                         }
                     }
+                    #[cfg(target_os = "macos")]
                     if !self.saving
                         && self.list.iter().any(|x| x.id == p.id)
                         && ui.button("清理旧版密码…").clicked()
@@ -1409,9 +1424,17 @@ impl App {
                             ui,
                             "等待查询",
                             if t.p.engine == MongoDB {
-                                "填写筛选条件或聚合管道，按 ⌘ Enter 执行"
+                                if cfg!(target_os = "windows") {
+                                    "填写筛选条件或聚合管道，按 Ctrl+Enter 执行"
+                                } else {
+                                    "填写筛选条件或聚合管道，按 ⌘ Enter 执行"
+                                }
                             } else {
-                                "选中语句或将光标置于语句中，按 ⌘ Enter 执行"
+                                if cfg!(target_os = "windows") {
+                                    "选中语句或将光标置于语句中，按 Ctrl+Enter 执行"
+                                } else {
+                                    "选中语句或将光标置于语句中，按 ⌘ Enter 执行"
+                                }
                             },
                         );
                     } else if t.status.ends_with(" ms") {

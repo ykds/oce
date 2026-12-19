@@ -163,6 +163,9 @@ pub(super) fn process(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "windows")]
+    const APP: &str = "C:/中文 工具/OCE/oce.exe";
+    #[cfg(target_os = "macos")]
     const APP: &str = "/Applications/OCE.app/Contents/MacOS/oce";
     #[test]
     fn all_json_clients_preserve_unrelated_data_and_relocate() -> Result<()> {
@@ -171,6 +174,9 @@ mod tests {
             .chain(agents::LEGACY)
             .filter(|a| *a != Agent::Codex)
         {
+            #[cfg(target_os = "windows")]
+            let old = Path::new("C:/旧 目录/oce.exe");
+            #[cfg(target_os = "macos")]
             let old = Path::new("/tmp/Old.app/Contents/MacOS/oce");
             let exe = Path::new(APP);
             let raw = r#"{"中文": 123456789012345678901234567890, "unrelated":true}"#;

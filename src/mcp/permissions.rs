@@ -89,13 +89,9 @@ impl Bridge {
         self.policy.current()
     }
     pub fn save_permissions(&self, settings: Permissions) -> Result<()> {
-        use std::os::unix::fs::DirBuilderExt;
         let path = Permissions::file();
         let dir = path.parent().unwrap();
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
+        config::private_dir(dir)?;
         ensure!(!dir.is_symlink(), "配置目录异常");
         config::atomic_write(&path, &serde_json::to_vec(&settings)?)?;
         *self.policy.0.write().unwrap() = settings;

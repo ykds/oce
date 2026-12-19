@@ -17,7 +17,11 @@ impl Default for Shortcut {
     fn default() -> Self {
         Self {
             key: 'J',
-            modifiers: CTRL | OPT | CMD,
+            modifiers: if cfg!(target_os = "windows") {
+                CTRL | OPT
+            } else {
+                CTRL | OPT | CMD
+            },
         }
     }
 }
@@ -50,7 +54,7 @@ mod tests {
         let m = Modifiers {
             ctrl: true,
             alt: true,
-            mac_cmd: true,
+            mac_cmd: cfg!(target_os = "macos"),
             ..Default::default()
         };
         assert_eq!(Shortcut::capture(Key::J, m), Some(Shortcut::default()));
@@ -307,6 +311,23 @@ impl Shortcut {
                 continue;
             }
             keycap(m);
+            if cfg!(target_os = "windows") {
+                let label = match flag {
+                    CTRL => "Ctrl",
+                    OPT => "Alt",
+                    SHIFT => "Shift",
+                    _ => "Win",
+                };
+                p.text(
+                    m,
+                    Align2::CENTER_CENTER,
+                    label,
+                    FontId::proportional(10.),
+                    ink,
+                );
+                m.x += STEP;
+                continue;
+            }
             let line = |points: &[(f32, f32)]| {
                 p.line(
                     points.iter().map(|&(x, y)| m + vec2(x, y)).collect(),

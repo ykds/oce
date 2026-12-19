@@ -1,9 +1,6 @@
 use crate::brand;
 use eframe::egui::*;
-use std::{
-    mem::MaybeUninit,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 const INTERVAL: Duration = Duration::from_secs(2);
 
@@ -14,6 +11,24 @@ pub struct Monitor {
     memory: String,
 }
 
+#[cfg(target_os = "windows")]
+unsafe extern "C" {
+    fn oce_cpu() -> f64;
+    fn oce_memory() -> u64;
+}
+#[cfg(target_os = "windows")]
+fn cpu_seconds() -> Option<f64> {
+    let value = unsafe { oce_cpu() };
+    (value >= 0.).then_some(value)
+}
+#[cfg(target_os = "windows")]
+fn footprint() -> Option<u64> {
+    let value = unsafe { oce_memory() };
+    (value > 0).then_some(value)
+}
+#[cfg(target_os = "macos")]
+use std::mem::MaybeUninit;
+#[cfg(target_os = "macos")]
 fn cpu_seconds() -> Option<f64> {
     let mut time = MaybeUninit::<libc::timespec>::uninit();
     // SAFETY: clock_gettime initializes the timespec on success.
@@ -26,6 +41,7 @@ fn cpu_seconds() -> Option<f64> {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn footprint() -> Option<u64> {
     let mut info = MaybeUninit::<libc::rusage_info_v0>::uninit();
     // SAFETY: the flavor specifies the exact output layout for this opaque buffer.

@@ -64,7 +64,11 @@ impl std::fmt::Display for Failure {
 
 fn mode_picker(ui: &mut Ui, remember: &mut bool) {
     ui.checkbox(remember, "在本机记住密码")
-        .on_hover_text("仅在本机加密保存，不使用钥匙串。取消勾选并保存可移除密码");
+        .on_hover_text(if cfg!(target_os = "windows") {
+            "仅在本机加密保存。取消勾选并保存可移除密码"
+        } else {
+            "仅在本机加密保存，不使用钥匙串。取消勾选并保存可移除密码"
+        });
 }
 pub fn picker(ui: &mut Ui, remember: &mut bool) {
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

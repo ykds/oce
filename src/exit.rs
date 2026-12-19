@@ -91,8 +91,13 @@ impl App {
                 ui.add_space(8.);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let quit = ui.add_sized([92., 32.], Button::new("退出 OCE"));
+                    #[cfg(target_os = "windows")]
+                    let can_hide = self.menu.as_ref().is_some_and(menu::Menu::can_hide);
+                    #[cfg(target_os = "macos")]
+                    let can_hide = true;
                     let background = ui
-                        .add_sized([96., 32.], Button::new("后台运行"))
+                        .add_enabled(can_hide, Button::new("后台运行").min_size(vec2(96., 32.)))
+                        .on_disabled_hover_text("请先启用托盘图标或可用的全局快捷键")
                         .on_hover_text("保留连接，使用已设置的快捷键打开快捷查询");
                     let cancel = ui.add_sized(
                         [80., 32.],

@@ -9,12 +9,14 @@ unsafe extern "C" {
     fn oce_icon(enable: bool, png: *const u8, n: usize);
     fn oce_background();
     fn oce_focus(quick: bool);
+    #[cfg(target_os = "windows")]
+    fn oce_tray_visible() -> bool;
     fn oce_stop();
     fn oce_forget_icon();
 }
 
 pub(super) fn glass(cards: &[[f32; 5]], dark: bool) {
-    // AppKit consumes the point coordinates and opacity synchronously on the UI thread.
+    // The native window consumes the point coordinates and opacity synchronously on the UI thread.
     unsafe { oce_glass(cards.as_ptr().cast(), cards.len(), dark) }
 }
 
@@ -62,13 +64,18 @@ pub struct Menu {
 }
 
 impl Menu {
-    // AppKit calls and the lifetime of this object are confined to the UI thread.
+    // Native calls and the lifetime of this object are confined to the UI thread.
     pub fn new(c: &Context) -> Self {
         let (tx, rx) = mpsc::channel();
         HANDLER.with_borrow_mut(|slot| *slot = Some((c.clone(), tx)));
-        unsafe {
-            oce_start(notify, quick::EDITOR.x, quick::EDITOR.y, quick::FULL_HEIGHT);
+        let result =
+            unsafe { oce_start(notify, quick::EDITOR.x, quick::EDITOR.y, quick::FULL_HEIGHT) };
+        #[cfg(target_os = "windows")]
+        if result != 0 {
+            crate::windows::alert("无法启动托盘和全局快捷键服务。");
         }
+        #[cfg(target_os = "macos")]
+        let _ = result;
         let recorder = shortcut::Recorder::new();
         let enabled = config::menu_enabled();
         unsafe { oce_icon(enabled, brand::ICON.as_ptr(), brand::ICON.len()) }
@@ -89,6 +96,10 @@ impl Menu {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    pub fn can_hide(&self) -> bool {
+        self.recorder.registered() || unsafe { oce_tray_visible() }
+    }
     pub fn hide(&mut self) {
         self.hidden = true;
         unsafe { oce_background() }
@@ -204,7 +215,7 @@ impl Menu {
                                 oce_icon(enabled, brand::ICON.as_ptr(), brand::ICON.len())
                             }
                         }
-                        Err(e) => *warning = format!("未能保存菜单栏偏好。{e}"),
+                        Err(e) => *warning = format!("未能保存图标偏好。{e}"),
                     }
                 }
                 self.recorder.show(ui);
@@ -367,7 +378,11 @@ fn appearance(ui: &mut Ui, warning: &mut String) {
 
 fn menu_switch(ui: &mut Ui, enabled: bool) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.), Sense::click());
-    let label = "在菜单栏显示 OCE";
+    let label = if cfg!(target_os = "windows") {
+        "在系统托盘显示 OCE"
+    } else {
+        "在菜单栏显示 OCE"
+    };
     resp.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, enabled, label));
     let t = ui.ctx().animate_bool_with_time(resp.id, enabled, 0.13);
     let p = ui.painter();
@@ -386,7 +401,11 @@ fn menu_switch(ui: &mut Ui, enabled: bool) -> bool {
     p.rect_filled(Rect::from_center_size(center, vec2(34., 20.)), 10., fill);
     p.circle_filled(center + vec2(14. * t - 7., 0.), 8., Color32::WHITE);
     resp.on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text("也可在系统设置 → 菜单栏 → 允许在菜单栏显示中管理")
+        .on_hover_text(if cfg!(target_os = "windows") {
+            "左键打开快捷查询，右键打开菜单"
+        } else {
+            "也可在系统设置 → 菜单栏 → 允许在菜单栏显示中管理"
+        })
         .clicked()
 }
 

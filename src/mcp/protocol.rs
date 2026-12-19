@@ -89,7 +89,8 @@ fn tools(permissions: Permissions) -> Value {
     list.retain(|t| permissions.allows(t["name"].as_str().unwrap()));
     json!({"tools":list})
 }
-fn forward(args: &Value) -> Result<Value> {
+#[cfg(target_os = "macos")]
+fn exchange(args: &Value) -> Result<Vec<u8>> {
     use std::os::unix::net::UnixStream;
     let mut socket = match UnixStream::connect(path()) {
         Ok(socket) => socket,
@@ -100,9 +101,7 @@ fn forward(args: &Value) -> Result<Value> {
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
                 ) =>
         {
-            return Ok(
-                json!({"connections":[],"hint":"请确认 OCE 已注册 MCP，并在工作台连接并选择数据库"}),
-            );
+            return Ok(serde_json::to_vec(&disconnected())?);
         }
         Err(e) => return Err(e.into()),
     };
@@ -113,6 +112,16 @@ fn forward(args: &Value) -> Result<Value> {
     socket.shutdown(std::net::Shutdown::Write)?;
     let mut out = Vec::new();
     socket.take(MAX_OUTPUT as u64 + 1).read_to_end(&mut out)?;
+    Ok(out)
+}
+pub(super) fn disconnected() -> Value {
+    json!({"value":{"connections":[],"hint":"请确认 OCE 已注册 MCP，并在工作台连接并选择数据库"}})
+}
+fn forward(args: &Value) -> Result<Value> {
+    #[cfg(target_os = "windows")]
+    let out = pipe::exchange(args)?;
+    #[cfg(target_os = "macos")]
+    let out = exchange(args)?;
     let mut answer: Value =
         serde_json::from_slice(&out).map_err(|_| anyhow::anyhow!("会话已结束或超时"))?;
     if let Some(e) = answer["error"].as_str() {
