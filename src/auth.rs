@@ -1,0 +1,188 @@
+use super::*;
+
+pub struct AuthRequired;
+impl std::fmt::Display for AuthRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("需要密码或密码不正确")
+    }
+}
+impl std::fmt::Debug for AuthRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+impl std::error::Error for AuthRequired {}
+
+pub fn authentication_error(error: &anyhow::Error) -> bool {
+    if error.is::<AuthRequired>() {
+        return true;
+    }
+    if let Some(pg) = error.downcast_ref::<tokio_postgres::Error>() {
+        if let Some(code) = pg.code() {
+            return code.code() == "28P01";
+        }
+        return error.chain().any(|e| e.to_string() == "password missing");
+    }
+    if let Some(mongo) = error.downcast_ref::<mongodb::error::Error>() {
+        use mongodb::error::ErrorKind;
+        return match mongo.kind.as_ref() {
+            ErrorKind::Authentication { .. } => true,
+            ErrorKind::Command(e) => e.code == 18,
+            _ => false,
+        };
+    }
+    if let Some(td) = error.downcast_ref::<taos::Error>() {
+        let msg = td.to_string().to_lowercase();
+        return [
+            "authentication fail",
+            "invalid password",
+            "incorrect password",
+            "password can not be empty",
+        ]
+        .iter()
+        .any(|v| msg.contains(v));
+    }
+    false
+}
+pub enum Failure {
+    Authentication,
+    Other(String),
+}
+impl From<&str> for Failure {
+    fn from(s: &str) -> Self {
+        Self::Other(s.into())
+    }
+}
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Authentication => write!(f, "{AuthRequired}"),
+            Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+fn mode_picker(ui: &mut Ui, remember: &mut bool) {
+    ui.checkbox(remember, "在本机记住密码")
+        .on_hover_text("仅在本机加密保存，不使用钥匙串。取消勾选并保存可移除密码");
+}
+pub fn picker(ui: &mut Ui, remember: &mut bool) {
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        mode_picker(ui, remember)
+    });
+}
+impl App {
+    pub fn prompt(&mut self, mut p: Profile, message: &str) {
+        p.password = String::new();
+        self.password_only = true;
+        self.focus_password = true;
+        self.test = None;
+        self.saving = false;
+        self.notice = message.into();
+        self.draft = Some(p)
+    }
+    pub fn verify_save(&mut self, c: &Context, p: &Profile) {
+        if self.saving {
+            return;
+        }
+        if let Err(e) = p.validate() {
+            self.notice = e.to_string();
+            return;
+        }
+        self.notice = "正在验证连接…".into();
+        self.saving = true;
+        self.test = Some(start(
+            &self.rt,
+            c,
+            p.clone(),
+            db::catalog(p),
+            String::new(),
+            db::Request::Catalog,
+        ));
+    }
+    pub fn commit_verified(&mut self, p: &Profile, grid: Grid) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self
+                .tabs
+                .iter()
+                .chain(self.quick.tab())
+                .any(|t| t.p.id == p.id && (t.edit.busy() || t.edit.dirty())),
+            "该连接有待提交修改，请先确认写入或刷新放弃修改"
+        );
+        let mut verified = p.clone();
+        verified.needs_password = !p.password.is_empty();
+        config::save(&mut self.list, &verified, false)?;
+        for tab in &mut self.tabs {
+            if tab.p.id == p.id {
+                let db = tab.p.db.clone();
+                tab.p = p.clone();
+                tab.p.db = db;
+                tab.clear_result();
+                tab.job = None;
+                tab.status.clear();
+                tab.error.clear();
+            }
+        }
+        self.accept_verified(p.clone(), grid);
+        Ok(())
+    }
+    pub fn password_dialog(&mut self, c: &Context, p: &mut Profile) -> bool {
+        let mut keep = true;
+        let modal = Modal::new(Id::new("login"))
+            .frame(
+                Frame::window(&c.style())
+                    .inner_margin(22)
+                    .corner_radius(12.),
+            )
+            .show(c, |ui| {
+                ui.set_width(360.);
+                ui.horizontal(|ui| {
+                    ui.add(self.brand.logo(p.engine, 24.));
+                    ui.heading("连接数据库");
+                });
+                ui.strong(&p.name);
+                ui.label(
+                    RichText::new(format!(
+                        "{}@{}  /  {}",
+                        p.user,
+                        p.addresses(),
+                        if p.db.is_empty() {
+                            "所有数据库"
+                        } else {
+                            &p.db
+                        }
+                    ))
+                    .color(brand::muted(ui)),
+                );
+                ui.add_space(4.);
+                let mut enter = false;
+                ui.add_enabled_ui(!self.saving, |ui| {
+                    let response = field(ui, 360., "密码", &mut p.password, true);
+                    if self.focus_password {
+                        response.request_focus();
+                        self.focus_password = false;
+                    }
+                    enter = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    mode_picker(ui, &mut p.remember);
+                });
+                if !self.notice.is_empty() {
+                    ui.label(&self.notice);
+                }
+                ui.separator();
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add_enabled_ui(!self.saving, |ui| primary(ui, "连接"))
+                        .inner
+                        .clicked()
+                        || enter
+                    {
+                        self.verify_save(c, p)
+                    }
+                    if ui.button("取消").clicked() {
+                        keep = false
+                    }
+                });
+            });
+        keep && !modal.should_close()
+    }
+}
