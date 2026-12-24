@@ -308,6 +308,8 @@ struct App {
     test: Option<Job>,
     draft: Option<Profile>,
     login: Option<auth::Login>,
+    #[cfg(target_os = "macos")]
+    offer_keychain: bool,
     focus_password: bool,
     saving: bool,
     nodes: nodes::NodeForm,
@@ -528,6 +530,8 @@ impl App {
             test: None,
             draft: None,
             login: None,
+            #[cfg(target_os = "macos")]
+            offer_keychain: false,
             focus_password: false,
             saving: false,
             nodes: Default::default(),
@@ -542,7 +546,7 @@ impl App {
         }
     }
     fn edit(&mut self, p: Profile) {
-        self.notice.clear();
+        self.clear_profile_notice();
         self.login = None;
         self.saving = false;
         self.delete = false;
@@ -592,7 +596,7 @@ impl App {
                         c.request_repaint();
                         return;
                     }
-                    Err(e) => self.notice = e.to_string(),
+                    Err(e) => self.profile_error(e),
                 },
                 Ok(_) => self.notice = format!("连接成功 · {ms} ms"),
                 Err(err) => {
@@ -650,7 +654,7 @@ impl App {
                                 if kind != p.engine {
                                     p = kind.new_profile();
                                     self.nodes = nodes::NodeForm::new(&p);
-                                    self.notice.clear();
+                                    self.clear_profile_notice();
                                     self.test = None;
                                     self.delete = false;
                                 }
@@ -702,9 +706,7 @@ impl App {
                 if p.port == 0 {
                     ui.colored_label(ui.visuals().error_fg_color, "端口范围为 1 到 65535");
                 } else if !self.notice.is_empty() {
-                    ScrollArea::vertical().max_height(42.).show(ui, |ui| {
-                        ui.label(&self.notice);
-                    });
+                    self.profile_notice(ui);
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -715,8 +717,10 @@ impl App {
                         .clicked()
                     {
                         let mut candidate = p.clone();
+                        self.test = None;
+                        self.clear_profile_notice();
                         match candidate.resolve_password(&self.list) {
-                            Err(e) => self.notice = e.to_string(),
+                            Err(e) => self.profile_error(e),
                             Ok(()) => {
                                 self.notice = "测试中…".into();
                                 let query = db::catalog(&candidate);
@@ -742,6 +746,7 @@ impl App {
                             .clicked()
                     {
                         if self.delete {
+                            self.clear_profile_notice();
                             match config::save(&mut self.list, &p, true) {
                                 Ok(_) => {
                                     self.disconnect(&p.id);
@@ -772,9 +777,10 @@ impl App {
                             .clicked()
                         {
                             self.test = None;
+                            self.clear_profile_notice();
                             match self.save_only(&p) {
                                 Ok(()) => keep = false,
-                                Err(e) => self.notice = e.to_string(),
+                                Err(e) => self.profile_error(e),
                             }
                         }
                         if ui.button("取消").clicked() {
