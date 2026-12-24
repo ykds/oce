@@ -393,6 +393,7 @@ fn clear_directory(dir: &std::path::Path) -> Result<()> {
             .strip_prefix("profiles.")
             .or_else(|| name.strip_prefix("favorites."))
             .or_else(|| name.strip_prefix("history."))
+            .or_else(|| name.strip_prefix("sidebar."))
             .or_else(|| name.strip_prefix("shortcut."))
             .or_else(|| name.strip_prefix("mcp-permissions."))
             .or_else(|| name.strip_prefix("guard-codex."))
@@ -410,6 +411,7 @@ fn clear_directory(dir: &std::path::Path) -> Result<()> {
             )
             || name == "theme"
             || name == "menu-hidden"
+            || name == "sidebar.json"
             || name == "shortcut.json"
             || name == "mcp-permissions.json"
             || temporary
@@ -435,6 +437,8 @@ fn cleanup_is_scoped_and_repeatable() -> Result<()> {
     fs::write(dir.join("favorites.432.tmp"), "")?;
     fs::write(dir.join("theme"), "dark")?;
     fs::write(dir.join("menu-hidden"), "")?;
+    fs::write(dir.join("sidebar.json"), "[]")?;
+    fs::write(dir.join("sidebar.432.tmp"), "")?;
     fs::write(dir.join("shortcut.json"), "")?;
     fs::write(dir.join("mcp-permissions.json"), "{}")?;
     fs::write(dir.join("mcp-permissions.432.tmp"), "")?;
@@ -582,6 +586,51 @@ pub(crate) fn atomic_write(f: &Path, data: &[u8]) -> Result<()> {
         let _ = fs::remove_file(&temp);
     }
     save
+}
+
+pub(crate) fn load_sidebar(dir: &Path) -> Result<Vec<Engine>> {
+    let mut options = fs::OpenOptions::new();
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        if dir.try_exists()? {
+            private_dir(dir)?;
+        }
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let input = options.read(true).open(dir.join("sidebar.json"))?;
+    #[cfg(target_os = "windows")]
+    crate::windows::verify(&input)?;
+    Ok(serde_json::from_reader(input)?)
+}
+
+pub(crate) fn save_sidebar(dir: &Path, collapsed: &[Engine]) -> Result<()> {
+    private_dir(dir)?;
+    ensure!(!dir.is_symlink(), "配置目录不能是符号链接");
+    atomic_write(&dir.join("sidebar.json"), &serde_json::to_vec(collapsed)?)
+}
+
+#[test]
+fn sidebar_settings_round_trip_in_private_directory() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("oce 连接分组 {}", Postgres.new_profile().id));
+    save_sidebar(&dir, &[Postgres, MongoDB])?;
+    assert_eq!(load_sidebar(&dir)?, [Postgres, MongoDB]);
+    save_sidebar(&dir, &[ClickHouse])?;
+    assert_eq!(load_sidebar(&dir)?, [ClickHouse]);
+    #[cfg(target_os = "windows")]
+    {
+        let path = dir.join("sidebar.json");
+        crate::windows::verify(&fs::File::open(&path)?)?;
+        let status = std::process::Command::new("icacls.exe")
+            .arg(&path)
+            .args(["/grant", "*S-1-1-0:R"])
+            .status()?;
+        assert!(status.success());
+        assert!(load_sidebar(&dir).is_err());
+    }
+    clear_directory(&dir)?;
+    assert!(!dir.exists());
+    Ok(())
 }
 
 pub fn load_shortcut() -> Result<crate::shortcut::Bindings> {

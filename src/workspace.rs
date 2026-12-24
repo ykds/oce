@@ -74,11 +74,11 @@ pub fn connection_group(
     current: bool,
     expanded: bool,
 ) -> bool {
-    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::click());
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 32.), Sense::click());
     let muted = brand::muted(ui);
     let accent = brand::accent(ui);
     let paint = ui.painter();
-    if current || r.hovered() {
+    if (current && !expanded) || r.hovered() {
         paint.rect_filled(
             rect,
             7.,
@@ -108,7 +108,7 @@ pub fn connection_group(
     let count = if online == 0 {
         total.to_string()
     } else {
-        format!("{online} / {total}")
+        format!("{online}/{total}")
     };
     let text = paint.layout_no_wrap(
         count,
@@ -137,7 +137,7 @@ pub fn connection_group(
         } else {
             ui.visuals().text_color()
         },
-        14.,
+        13.,
     );
     r.on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(format!(
@@ -149,12 +149,11 @@ pub fn connection_group(
 
 pub fn connection(
     ui: &mut Ui,
-    brand: &brand::Brand,
     p: &Profile,
     selected: bool,
     status: sessions::Status,
     shared: bool,
-    grouped: bool,
+    last: bool,
 ) -> RowAction {
     use sessions::Status::*;
     let blue = brand::accent(ui);
@@ -171,11 +170,11 @@ pub fn connection(
         Offline => ("未连接", muted, "连接"),
     };
     let show_db = status == Online && !p.db.is_empty();
-    let height = if show_db { 74. } else { 54. };
+    let height = if show_db { 68. } else { 48. };
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let (body, controls) = rect.split_left_right_at_x(rect.right() - 78.);
     let mut controls = controls;
-    controls.max.y = controls.min.y + 54.;
+    controls.max.y = controls.min.y + 48.;
     let (button, menu) = controls.split_left_right_at_x(controls.left() + 46.);
     let interact = |area, key| {
         ui.interact(area, ui.id().with((&p.id, key)), Sense::click())
@@ -201,25 +200,22 @@ pub fn connection(
         Stroke::new(1_f32, blue.gamma_multiply(0.26 * level)),
         StrokeKind::Inside,
     );
-    if grouped {
-        paint.vline(
-            rect.left() + 12.,
-            rect.y_range(),
-            Stroke::new(1_f32, muted.gamma_multiply(0.24)),
-        );
-    } else {
-        brand.logo(p.engine, 21.).paint_at(
-            ui,
-            Rect::from_center_size(rect.left_top() + vec2(22., 26.), Vec2::splat(21.)),
-        );
-    }
-    let inset = if grouped { 27. } else { 40. };
+    let guide = Stroke::new(1_f32, muted.gamma_multiply(0.2));
+    let x = rect.left() + 12.;
+    let y = rect.top() + 16.;
+    paint.vline(
+        x,
+        rect.top() - 2. ..=if last { y } else { rect.bottom() },
+        guide,
+    );
+    paint.hline(x..=x + 9., y, guide);
+    let inset = 28.;
     let mut title = body;
     title.min += vec2(inset, 5.);
     title.max.y = title.min.y + 22.;
     title.max.x -= 4.;
     caption(ui, title, &p.name, ui.visuals().strong_text_color(), 14.);
-    let dot = body.left_top() + vec2(inset + 4., 36.);
+    let dot = body.left_top() + vec2(inset + 4., 34.);
     paint.circle_filled(dot, 3.5, color);
     let mut info = body;
     info.min = dot + vec2(9., -10.);
@@ -230,7 +226,7 @@ pub fn connection(
         let mut database = info.translate(vec2(0., 19.));
         database.max.x = rect.right() - 9.;
         if shared {
-            let chip = Rect::from_center_size(rect.right_bottom() - vec2(39., 18.), vec2(62., 22.));
+            let chip = Rect::from_center_size(rect.right_bottom() - vec2(39., 15.), vec2(62., 22.));
             database.max.x = chip.left() - 4.;
             paint.rect_filled(chip, 6., green.gamma_multiply(0.12));
             paint.circle_filled(chip.left_center() + vec2(12., 0.), 3., green);
@@ -248,12 +244,15 @@ pub fn connection(
         }
         caption(ui, database, &p.db, muted, 13.);
     }
+    let hovered = row.hovered() || toggle.hovered() || dots.hovered();
     let tone = if status == Online {
         if toggle.hovered() {
             ui.visuals().error_fg_color
         } else {
             muted
         }
+    } else if status == Offline && !hovered && !selected {
+        muted
     } else {
         blue
     };
@@ -263,7 +262,7 @@ pub fn connection(
         7.,
         tone.gamma_multiply(if toggle.hovered() {
             0.14
-        } else if status == Online {
+        } else if status == Online || (status == Offline && !hovered && !selected) {
             0.
         } else {
             0.09
@@ -475,7 +474,10 @@ pub fn tabs(
 ) -> (Option<CloseTabs>, bool) {
     let mut close = None;
     let mut new = false;
-    ScrollArea::horizontal().id_salt("tabs").show(ui, |ui| {
+    let strip = ScrollArea::horizontal()
+        .id_salt("tabs")
+        .max_width(ui.available_width() - 104.);
+    strip.show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.;
             for (i, t) in tabs.iter().enumerate() {
@@ -1060,9 +1062,12 @@ fn middle(text: &str, max: usize) -> String {
         .collect()
 }
 fn tab_title(ui: &Ui, text: &str, width: f32) -> String {
+    fit_title(ui, text, width, 14.)
+}
+pub fn fit_title(ui: &Ui, text: &str, width: f32, size: f32) -> String {
     let measure = |s: &str| {
         ui.painter()
-            .layout_no_wrap(s.to_owned(), FontId::proportional(14.), Color32::WHITE)
+            .layout_no_wrap(s.to_owned(), FontId::proportional(size), Color32::WHITE)
             .size()
             .x
     };

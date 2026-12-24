@@ -359,6 +359,7 @@ impl App {
     fn open_favorite(&mut self, c: &Context, q: Query) {
         self.favorites.pending = None;
         if let Some(i) = self.tabs.iter().position(|t| t.favorite == Some(q.id)) {
+            self.catalog_open = false;
             self.idx = i;
             self.follow_tab(c);
             return;
@@ -397,6 +398,7 @@ impl App {
         let mut tab = Tab::new(p, q.name, q.sql, table, q.source, self.serial);
         tab.favorite = (q.id != 0).then_some(q.id);
         self.idx = self.tabs.len();
+        self.catalog_open = false;
         self.tabs.push(tab);
     }
     pub(super) fn resume_favorite(&mut self, c: &Context, p: &Profile) {
@@ -984,6 +986,7 @@ mod tests {
             assert!(q.matches(&app.list, "warehouse"));
             assert!(q.matches(&app.list, "reporting"));
             app.open_favorite(&c, q.clone());
+            assert!(!app.catalog_open);
             let tab = &mut app.tabs[app.idx];
             assert_eq!(tab.p.id, p.id);
             assert_eq!(tab.p.db, p.db);
@@ -991,7 +994,9 @@ mod tests {
             assert_eq!(tab.table, q.collection);
             assert!(tab.job.is_none() && tab.grid.rows.is_empty());
             tab.sql = "unsaved".into();
+            app.catalog_open = true;
             app.open_favorite(&c, q);
+            assert!(!app.catalog_open);
             assert_eq!(app.tabs.len(), id + 1);
             assert_eq!(app.tabs[app.idx].sql, "unsaved");
         }
