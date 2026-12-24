@@ -4,9 +4,18 @@
 
 ## 生成可执行文件
 
-1. 在 Windows 10 或 11 x64 上安装稳定版 Rust（MSVC）、Visual Studio 2022 Build Tools 的“使用 C++ 的桌面开发”工作负载及 Windows SDK。建议使用普通用户、NTFS 磁盘和支持 Vulkan 或 OpenGL 的显卡驱动。
-2. 解压至本地目录，例如 `C:\dev\oce`。在项目根目录打开终端，运行 `.\packaging\windows.cmd`。首次构建需要联网下载 Cargo 依赖。遇到缺少目标的提示时，执行 `rustup target add x86_64-pc-windows-msvc`。
-3. 脚本依次执行锁定依赖检查、测试、mirror 调试构建和默认 release 构建。它检查 PE 架构并通过标准输入输出执行 MCP ping。看到 `Verified Windows x64 build` 后，双击 `dist\x86_64-pc-windows-msvc\oce.exe`。构建失败时保留第一条错误及其上下文，旧产物可能仍在输出目录。
+在 Windows 10 或 11 x64 上打开终端，进入项目根目录，运行以下命令。建议将项目放在本地 NTFS 目录，例如 `C:\dev\oce`。
+
+```powershell
+.\packaging\windows.cmd
+```
+
+1. 脚本检查 Rust x64 MSVC 工具链（最低 1.94.1）、Cargo、标准库、Visual Studio 2022 或更新版本的 C++ x64 工具及 Windows SDK。环境齐全时直接构建。
+2. 缺少组件时，脚本先列出需要安装或更新的内容及路径。输入 `y`、`yes` 或「是」后才下载并安装。按回车或输入其他内容会取消安装和构建。Visual Studio 安装需要管理员确认。若安装器要求重启，重启后重新运行同一命令。
+3. 脚本优先补充现有 Visual Studio 实例。新安装使用 `%ProgramFiles(x86)%\Microsoft Visual Studio\2022\BuildTools`，SDK 默认位于 `%ProgramFiles(x86)%\Windows Kits\10`。Rust 默认使用 `%USERPROFILE%\.rustup` 和 `%USERPROFILE%\.cargo`，尊重已有的 `RUSTUP_HOME` 和 `CARGO_HOME`。新安装的 rustup 不修改永久 PATH。
+4. 复检通过后依次运行锁定依赖检查、测试、mirror 调试构建和默认 release 构建。首次构建需要联网下载 Cargo 依赖。脚本验证 PE 架构和 MCP ping，复制成功后在最后一行打印 `dist\x86_64-pc-windows-msvc\oce.exe` 的绝对路径。失败时返回非零退出码，输出目录可能仍有旧文件。
+
+安装流程的隔离测试可在 PowerShell 中运行 `.\tests\windows-build.ps1`，使用模拟安装器，不修改系统环境。
 
 默认版在 `%LOCALAPPDATA%\OCE` 存储数据。多个副本共享同一用户的数据目录。配置目录只允许当前用户访问，已有目录权限不符时启动会失败。请勿通过给 Everyone 授权处理此错误。新建的主密钥保存在当前用户的 Windows 凭据管理器中，限定本机使用。`password.key` 仅保存查找索引。同一用户下的其他程序可能读取通用凭据，请只运行受信任的程序。退出 OCE 会清除进程中的主密钥缓存。
 
