@@ -286,11 +286,44 @@ pub fn remove_master(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+pub(crate) struct KeychainUnavailable;
+
+#[cfg(target_os = "macos")]
+impl std::fmt::Display for KeychainUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("无法静默读取钥匙串，已保留原密码。可返回连接列表临时登录。")
+    }
+}
+
+// Only ordinary password operations are silent. Explicit migration and
+// credential management retain their separate authorization checks.
+#[cfg(all(target_os = "macos", any(test, not(feature = "mirror"))))]
+fn without_keychain_ui<T>(operation: impl FnOnce() -> Result<T>) -> Result<T> {
+    use anyhow::Context;
+    use security_framework::os::macos::keychain::SecKeychain;
+    let _guard = if SecKeychain::user_interaction_allowed().context(KeychainUnavailable)? {
+        Some(SecKeychain::disable_user_interaction().context(KeychainUnavailable)?)
+    } else {
+        None
+    };
+    operation()
+}
+
 fn load(dir: &Path, create: bool, store: &mut impl Store) -> Result<LessSafeKey> {
     let material = match source(dir)? {
-        Some(Source::Keychain(id)) => store
-            .read(&id)
-            .map_err(|e| anyhow!("{VAULT_NAME}主密钥不可用，未替换原密钥。{e}"))?,
+        Some(Source::Keychain(id)) => {
+            #[cfg(target_os = "macos")]
+            let key = store
+                .read(&id)
+                .map_err(|e| e.context(KeychainUnavailable))?;
+            #[cfg(target_os = "windows")]
+            let key = store
+                .read(&id)
+                .map_err(|e| anyhow!("{VAULT_NAME}主密钥不可用，未替换原密钥。{e}"))?;
+            key
+        }
         Some(Source::Local(key)) => key,
         None => {
             ensure!(create, "找不到主密钥文件");
@@ -320,7 +353,11 @@ fn key(dir: &Path, create: bool) -> Result<LessSafeKey> {
         crate::windows::verify(&file)?;
         file.write_all(&key[..])?;
     }
-    SESSION.with_borrow_mut(|session| load(dir, create, session))
+    let load_key = || SESSION.with_borrow_mut(|session| load(dir, create, session));
+    #[cfg(all(target_os = "macos", not(any(test, feature = "mirror"))))]
+    return without_keychain_ui(load_key);
+    #[cfg(any(test, feature = "mirror", target_os = "windows"))]
+    load_key()
 }
 // A copied ciphertext must not be usable for a different server or account.
 fn binding(p: &Profile) -> Result<Aad<Vec<u8>>> {
@@ -412,6 +449,71 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn silent_keychain_scope_restores_interaction_after_error() -> Result<()> {
+        use security_framework::os::macos::keychain::SecKeychain;
+        let before = SecKeychain::user_interaction_allowed()?;
+        let result: Result<()> = without_keychain_ui(|| {
+            assert!(!SecKeychain::user_interaction_allowed()?);
+            without_keychain_ui(|| Ok(()))?;
+            assert!(!SecKeychain::user_interaction_allowed()?);
+            anyhow::bail!("simulated denial")
+        });
+        assert_eq!(result.unwrap_err().to_string(), "simulated denial");
+        assert_eq!(SecKeychain::user_interaction_allowed()?, before);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn silent_keychain_failure_uses_only_the_current_connection() -> Result<()> {
+        use crate::{App, db::Grid};
+        use eframe::egui::*;
+        let mut p = Postgres.new_profile();
+        let dir = std::env::temp_dir().join(format!("oce-silent-{}", p.id));
+        crate::config::private_dir(&dir)?;
+        let mut store = MockStore::default();
+        load(&dir, true, &mut store)?;
+        let marker = fs::read(dir.join(KEY_FILE))?;
+        store.fail_read = true;
+        let error = load(&dir, false, &mut store).err().unwrap();
+        p.needs_password = true;
+        p.encrypted = Some(Encrypted {
+            nonce: [1; 12],
+            ciphertext: vec![2; 32],
+        });
+        let c = Context::default();
+        let mut app = App::new(&c);
+        app.list = vec![p.clone()];
+        let before = serde_json::to_vec(&app.list)?;
+        app.unlock_failed(&p, error);
+        assert!(app.draft.is_some(), "expected a database password prompt");
+        let _ = c.run(RawInput::default(), |c| app.dialog(c));
+        let frame = c.run(RawInput::default(), |c| app.dialog(c));
+        let labels = frame
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(labels.iter().any(|s| s.contains("仅本次")));
+        assert!(!labels.contains(&"在本机记住密码"));
+        let mut draft = app.draft.take().unwrap();
+        draft.password = "temporary-fixture".into();
+        app.commit_verified(&draft, Grid::default())?;
+        assert_eq!(app.sessions.open[&p.id].profile.password, draft.password);
+        app.disconnect(&p.id);
+        assert!(app.list[0].password.is_empty());
+        assert_eq!(before, serde_json::to_vec(&app.list)?);
+        assert_eq!(marker, fs::read(dir.join(KEY_FILE))?);
+        fs::remove_file(dir.join(KEY_FILE))?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+
     #[test]
     fn repeated_loads_read_keychain_once_per_session() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("oce-session-{}", Postgres.new_profile().id));
@@ -468,6 +570,29 @@ mod tests {
         assert!(load(&dir, true, &mut store).is_err());
         assert_eq!(store.values.len(), 1);
         fs::remove_file(path)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn unavailable_windows_credential_keeps_saved_key_and_reports_failure() -> Result<()> {
+        let p = Postgres.new_profile();
+        let dir = std::env::temp_dir().join(format!("oce-wincred-{}", p.id));
+        crate::config::private_dir(&dir)?;
+        let mut store = MockStore::default();
+        load(&dir, true, &mut store)?;
+        let marker = fs::read(dir.join(KEY_FILE))?;
+        store.fail_read = true;
+        let error = load(&dir, false, &mut store).err().unwrap();
+        assert!(error.to_string().contains(VAULT_NAME));
+        let mut app = crate::App::new(&eframe::egui::Context::default());
+        app.unlock_failed(&p, error);
+        assert_eq!(app.sessions.status(&p.id), crate::sessions::Status::Failed);
+        assert!(app.draft.is_none() && app.login.is_none());
+        assert_eq!(marker, fs::read(dir.join(KEY_FILE))?);
+        assert_eq!(store.values.len(), 1);
+        fs::remove_file(dir.join(KEY_FILE))?;
         fs::remove_dir(dir)?;
         Ok(())
     }
