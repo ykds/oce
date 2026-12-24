@@ -326,7 +326,7 @@ impl Tab {
                 ui.label(RichText::new(scope).size(12.).color(muted));
 
                 ui.add_space(11.);
-                if field(ui, ui.available_width(), "保存位置", &mut e.path, false).changed() {
+                if field(ui, ui.available_width(), "保存位置", &mut e.path).changed() {
                     e.error.clear();
                 }
                 if !e.error.is_empty() {

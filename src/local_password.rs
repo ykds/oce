@@ -613,15 +613,15 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn editor_shows_password_only_while_held() {
+    fn editor_toggles_password_in_place_and_hides_on_blur() {
         use eframe::egui::*;
         let c = Context::default();
         let mut app = crate::App::new(&c);
         let mut p = Postgres.new_profile();
         p.password = "preview-fixture".into();
         app.edit(p);
+        #[cfg(target_os = "macos")]
         app.profile_error(anyhow!(KeychainUnavailable));
         let mut render = |events| {
             c.run(
@@ -643,18 +643,40 @@ mod tests {
                 _ => None,
             })
         };
+        #[cfg(target_os = "macos")]
         assert!(find(&frame, "授权钥匙串").is_none());
         assert!(find(&frame, "preview-fixture").is_none());
-        let pos = find(&frame, "按住查看").unwrap();
+        render(vec![]);
+        let pos = c
+            .read_response(Id::new("password-eye"))
+            .expect("password eye")
+            .rect
+            .center();
         let press = |pressed| Event::PointerButton {
             pos,
             button: PointerButton::Primary,
             pressed,
             modifiers: Modifiers::NONE,
         };
-        render(vec![Event::PointerMoved(pos), press(true)]);
-        assert!(find(&render(vec![]), "preview-fixture").is_some());
-        assert!(find(&render(vec![press(false)]), "preview-fixture").is_none());
+        let mut click = || {
+            render(vec![Event::PointerMoved(pos), press(true)]);
+            render(vec![press(false)]);
+            render(vec![])
+        };
+        let plain = find(&click(), "preview-fixture").expect("shown after click");
+        assert!((plain.y - pos.y).abs() < 4. && plain.x < pos.x);
+        assert!(find(&click(), "preview-fixture").is_none());
+        assert!(find(&click(), "preview-fixture").is_some());
+        let blurred = c.run(
+            RawInput {
+                focused: false,
+                ..Default::default()
+            },
+            |c| app.dialog(c),
+        );
+        assert!(find(&blurred, "preview-fixture").is_none());
+        let focused = c.run(RawInput::default(), |c| app.dialog(c));
+        assert!(find(&focused, "preview-fixture").is_none());
         assert_eq!(app.draft.unwrap().password, "preview-fixture");
     }
 

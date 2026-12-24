@@ -317,6 +317,7 @@ struct App {
     draft: Option<Profile>,
     login: Option<auth::Login>,
     focus_password: bool,
+    password_preview: Option<zeroize::Zeroizing<String>>,
     saving: bool,
     nodes: nodes::NodeForm,
     notice: String,
@@ -352,22 +353,34 @@ fn input<'a>(v: &'a mut String, width: f32, secret: bool) -> TextEdit<'a> {
         .min_size(vec2(width, 36.))
         .desired_width(width - INPUT_PADDING.sum().x)
 }
-fn field(ui: &mut Ui, width: f32, name: &str, v: &mut String, secret: bool) -> Response {
+fn field(ui: &mut Ui, width: f32, name: &str, v: &mut String) -> Response {
+    let hint = if name == "数据库" {
+        "选填，留空列出所有库"
+    } else {
+        ""
+    };
+    framed_input(
+        ui,
+        width,
+        name,
+        input(v, width, false).hint_text(hint),
+        false,
+    )
+}
+
+fn framed_input(
+    ui: &mut Ui,
+    width: f32,
+    name: &str,
+    editor: TextEdit<'_>,
+    secret: bool,
+) -> Response {
     ui.allocate_ui_with_layout(vec2(width, 56.), Layout::top_down(Align::Min), |ui| {
+        ui.set_min_width(width);
         ui.spacing_mut().item_spacing.y = 4.;
         let label = ui.label(RichText::new(name).size(13.).color(brand::muted(ui)));
         let slot = ui.painter().add(Shape::Noop);
-        let r = ui
-            .add(
-                input(v, width, secret)
-                    .id_salt(if secret { "密码" } else { name })
-                    .hint_text(if name == "数据库" {
-                        "选填，留空列出所有库"
-                    } else {
-                        ""
-                    }),
-            )
-            .labelled_by(label.id);
+        let r = ui.add(editor.id_salt(name)).labelled_by(label.id);
         if secret && let Some(mut state) = text_edit::TextEditState::load(ui.ctx(), r.id) {
             state.clear_undoer();
             state.store(ui.ctx(), r.id);
@@ -384,7 +397,8 @@ fn field(ui: &mut Ui, width: f32, name: &str, v: &mut String, secret: bool) -> R
             ui.visuals().extreme_bg_color
         };
         // egui 0.31 returns the inner text area, excluding the input padding.
-        let outer = r.rect + INPUT_PADDING;
+        let mut outer = r.rect + INPUT_PADDING;
+        outer.set_width(width);
         ui.painter().set(slot, Shape::rect_filled(outer, 8., fill));
         ui.painter().rect_stroke(
             outer,
@@ -538,6 +552,7 @@ impl App {
             draft: None,
             login: None,
             focus_password: false,
+            password_preview: None,
             saving: false,
             nodes: Default::default(),
             notice: String::new(),
@@ -591,6 +606,9 @@ impl App {
         let Some(mut p) = self.draft.take() else {
             return;
         };
+        if !c.input(|i| i.focused) {
+            self.password_preview = None;
+        }
         let mut keep = true;
         if let Some((r, ms)) = poll(&mut self.test) {
             let saving = std::mem::take(&mut self.saving);
@@ -608,6 +626,7 @@ impl App {
                 Err(err) => {
                     if matches!(err, Failure::Authentication) {
                         p.password = String::new();
+                        self.password_preview = None;
                         self.focus_password = true;
                     }
                     self.notice = err.to_string();
@@ -618,6 +637,7 @@ impl App {
             if self.password_dialog(c, &mut p) {
                 self.draft = Some(p)
             } else {
+                self.password_preview = None;
                 self.login = None;
                 self.test = None;
                 self.saving = false;
@@ -667,8 +687,8 @@ impl App {
                             }
                             ui.add_space(3.);
                             ui.horizontal_top(|ui| {
-                                field(ui, 242., "连接名称", &mut p.name, false);
-                                field(ui, 242., "数据库", &mut p.db, false);
+                                field(ui, 242., "连接名称", &mut p.name);
+                                field(ui, 242., "数据库", &mut p.db);
                             });
                             self.nodes.show(ui, &mut p, &mut self.notice);
                             ui.horizontal(|ui| {
@@ -695,15 +715,10 @@ impl App {
                                     });
                                     ui.horizontal_top(|ui| {
                                         let w = if p.engine == MongoDB { 148. } else { 228. };
-                                        field(ui, w, "用户名", &mut p.user, false);
-                                        let label = if p.has_saved_password() {
-                                            "密码（留空沿用）"
-                                        } else {
-                                            "密码"
-                                        };
-                                        self.password_field(ui, w, label, &mut p);
+                                        field(ui, w, "用户名", &mut p.user);
+                                        self.password_field(ui, w, &mut p);
                                         if p.engine == MongoDB {
-                                            field(ui, w, "认证库", &mut p.auth, false);
+                                            field(ui, w, "认证库", &mut p.auth);
                                         }
                                     });
                                 });
@@ -798,6 +813,7 @@ impl App {
         if keep && !modal.should_close() {
             self.draft = Some(p)
         } else {
+            self.password_preview = None;
             self.test = None
         }
     }
@@ -1321,6 +1337,7 @@ impl eframe::App for App {
             return;
         }
         if self.menu.as_ref().is_some_and(|m| m.hidden) && self.exit == exit::Exit::Idle {
+            self.password_preview = None;
             return;
         }
         if self
@@ -1353,6 +1370,7 @@ impl eframe::App for App {
             ),
         );
         if self.exit == exit::Exit::Confirm {
+            self.password_preview = None;
             self.exit_dialog(c);
             return;
         }
@@ -1488,7 +1506,7 @@ fn editing_saved_connection_does_not_unlock_password() {
     let _ = ctx.run(RawInput::default(), |c| app.dialog(c));
     let frame = ctx.run(RawInput::default(), |c| app.dialog(c));
     assert!(frame.shapes.iter().any(|s| {
-        matches!(&s.shape, Shape::Text(t) if t.galley.text() == "密码（留空沿用）")
+        matches!(&s.shape, Shape::Text(t) if t.galley.text() == "••••••••")
     }));
     assert!(app.notice.is_empty());
     assert!(app.draft.as_ref().unwrap().password.is_empty());
@@ -1677,4 +1695,25 @@ fn catalog_drawer_tracks_connection_and_preserves_workspace_width() {
     app.disconnect(&other.id);
     app.disconnect(&p.id);
     assert!(!render(&mut app, vec![]).contains_key("对象浏览器"));
+}
+
+#[test]
+fn mongo_password_eye_stays_inside_its_column() {
+    let c = Context::default();
+    let mut app = App::new(&c);
+    let mut p = MongoDB.new_profile();
+    let mut eye = Rect::NOTHING;
+    let mut next = Rect::NOTHING;
+    let _ = c.run(RawInput::default(), |c| {
+        CentralPanel::default().show(c, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.;
+                field(ui, 148., "用户名", &mut p.user);
+                app.password_field(ui, 148., &mut p);
+                eye = c.read_response(Id::new("password-eye")).unwrap().rect;
+                next = field(ui, 148., "认证库", &mut p.auth).rect + INPUT_PADDING;
+            });
+        });
+    });
+    assert!(eye.right() + 12. <= next.left());
 }
