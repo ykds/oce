@@ -403,9 +403,21 @@ impl Tab {
             let r = modal().show(c, |ui| {
                 ui.set_width(338.);
                 ui.heading("添加字段");
-                ui.add(TextEdit::singleline(name).hint_text("字段名"));
-                ui.add(TextEdit::singleline(value).hint_text("JSON 值，例如 42、true 或 \"文本\""));
-                choices(ui, "添加到草稿")
+                ui.label("字段名");
+                ui.add(
+                    TextEdit::singleline(name)
+                        .desired_width(f32::INFINITY)
+                        .margin(6),
+                );
+                ui.label("JSON 值");
+                ui.add(
+                    TextEdit::singleline(value)
+                        .desired_width(f32::INFINITY)
+                        .margin(6)
+                        .hint_text("例如 42、true 或 \"文本\""),
+                );
+                ui.separator();
+                choices(ui, "添加到草稿", false)
             });
             if r.inner == Some(true) {
                 let added = (|| -> Result<String> {
@@ -474,6 +486,7 @@ impl Tab {
                     Action::Page(_) => "放弃并翻页",
                     Action::Run => "放弃并执行",
                 },
+                !save,
             )
         });
         if r.inner.is_some() || r.should_close() {
@@ -493,15 +506,17 @@ impl Tab {
         }
     }
 }
-fn choices(ui: &mut Ui, label: &str) -> Option<bool> {
+fn choices(ui: &mut Ui, label: &str, discard: bool) -> Option<bool> {
     ui.allocate_ui_with_layout(
         vec2(ui.available_width(), 30.),
         Layout::right_to_left(Align::Center),
         |ui| {
-            if ui
-                .button(RichText::new(label).color(brand::accent(ui)))
-                .clicked()
-            {
+            let action = if discard {
+                ui.button(RichText::new(label).color(ui.visuals().error_fg_color))
+            } else {
+                primary(ui, label)
+            };
+            if action.clicked() {
                 Some(true)
             } else if ui.button("取消").clicked() {
                 Some(false)

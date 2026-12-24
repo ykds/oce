@@ -367,11 +367,18 @@ impl App {
                 ));
                 ScrollArea::vertical().max_height(114.).show(ui, |ui| {
                     for t in &tabs {
-                        ui.weak(format!("{}  /  {}", t.p.db, t.title));
+                        let target = format!("{}  /  {}", t.p.db, t.title);
+                        ui.add(
+                            Label::new(RichText::new(&target).color(brand::muted(ui))).truncate(),
+                        )
+                        .on_hover_text(target);
                     }
                 });
                 if tabs.iter().any(|t| t.edit.dirty()) {
-                    ui.label("断开后，未提交的结果修改会丢失。");
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        "断开后，未提交的结果修改会丢失。",
+                    );
                 }
                 if tabs.iter().any(|t| t.job.is_some() || t.edit.busy()) {
                     ui.colored_label(
