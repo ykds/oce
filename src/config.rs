@@ -183,7 +183,19 @@ pub fn load() -> Result<Vec<Profile>> {
 pub fn save(list: &mut Vec<Profile>, p: &Profile, delete: bool) -> Result<()> {
     persist(list, p, delete, file())
 }
+pub fn save_verified(list: &mut Vec<Profile>, p: &Profile) -> Result<()> {
+    persist_inner(list, p, false, file(), true)
+}
 fn persist(list: &mut Vec<Profile>, p: &Profile, delete: bool, f: PathBuf) -> Result<()> {
+    persist_inner(list, p, delete, f, false)
+}
+fn persist_inner(
+    list: &mut Vec<Profile>,
+    p: &Profile,
+    delete: bool,
+    f: PathBuf,
+    verified: bool,
+) -> Result<()> {
     let mut next = list.clone();
     let index = next.iter().position(|x| x.id == p.id);
     if let Some(i) = index {
@@ -203,13 +215,14 @@ fn persist(list: &mut Vec<Profile>, p: &Profile, delete: bool, f: PathBuf) -> Re
                 entry.encrypted = old.encrypted.clone();
             } else {
                 entry.resolve_password_in(list, dir)?;
-                entry.encrypted = Some(Encrypted::seal(&entry, dir, false)?);
+                entry.encrypted = Some(Encrypted::seal(&entry, dir, false, false)?);
             }
         } else if entry.remember && !p.password.is_empty() {
             entry.encrypted = Some(Encrypted::seal(
                 p,
                 dir,
                 !list.iter().any(|v| v.encrypted.is_some()),
+                verified,
             )?);
         } else {
             entry.remember = false;
