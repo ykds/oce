@@ -62,6 +62,12 @@ impl std::fmt::Display for Failure {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Login {
+    Normal,
+    Temporary,
+}
+
 fn mode_picker(ui: &mut Ui, remember: &mut bool) {
     ui.checkbox(remember, "在本机记住密码").on_hover_text(
         "本机加密保存。新主密钥存入 macOS 钥匙串。已有本地密钥可在 MCP 客户端管理中迁移。",
@@ -73,9 +79,9 @@ pub fn picker(ui: &mut Ui, remember: &mut bool) {
     });
 }
 impl App {
-    pub fn prompt(&mut self, mut p: Profile, message: &str) {
+    pub fn prompt(&mut self, mut p: Profile, login: Login, message: &str) {
         p.password = String::new();
-        self.password_only = true;
+        self.login = Some(login);
         self.focus_password = true;
         self.test = None;
         self.saving = false;
@@ -90,7 +96,7 @@ impl App {
             self.notice = e.to_string();
             return;
         }
-        if !self.password_only
+        if self.login.is_none()
             && let Err(e) = p.resolve_password(&self.list)
         {
             self.notice = e.to_string();
@@ -116,9 +122,12 @@ impl App {
                 .any(|t| t.p.id == p.id && (t.edit.busy() || t.edit.dirty())),
             "该连接有待提交修改，请先确认写入或刷新放弃修改"
         );
-        let mut verified = p.clone();
-        verified.needs_password = !p.password.is_empty();
-        config::save(&mut self.list, &verified, false)?;
+        // Saving with remember=false would delete the existing ciphertext.
+        if self.login != Some(Login::Temporary) {
+            let mut verified = p.clone();
+            verified.needs_password = !p.password.is_empty();
+            config::save(&mut self.list, &verified, false)?;
+        }
         for tab in &mut self.tabs {
             if tab.p.id == p.id {
                 let db = tab.p.db.clone();
@@ -170,7 +179,11 @@ impl App {
                         self.focus_password = false;
                     }
                     enter = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    mode_picker(ui, &mut p.remember);
+                    if self.login == Some(Login::Temporary) {
+                        ui.label("仅本次连接使用，不会覆盖已保存的密码。");
+                    } else {
+                        mode_picker(ui, &mut p.remember);
+                    }
                 });
                 if !self.notice.is_empty() {
                     ui.label(&self.notice);

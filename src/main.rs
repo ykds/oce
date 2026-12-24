@@ -299,7 +299,7 @@ struct App {
 
     test: Option<Job>,
     draft: Option<Profile>,
-    password_only: bool,
+    login: Option<auth::Login>,
     focus_password: bool,
     saving: bool,
     nodes: nodes::NodeForm,
@@ -514,7 +514,7 @@ impl App {
 
             test: None,
             draft: None,
-            password_only: false,
+            login: None,
             focus_password: false,
             saving: false,
             nodes: Default::default(),
@@ -530,7 +530,7 @@ impl App {
     }
     fn edit(&mut self, p: Profile) {
         self.notice.clear();
-        self.password_only = false;
+        self.login = None;
         self.saving = false;
         self.delete = false;
         self.test = None;
@@ -574,6 +574,7 @@ impl App {
             match r {
                 Ok(grid) if saving => match self.commit_verified(&p, grid) {
                     Ok(()) => {
+                        self.login = None;
                         self.resume_favorite(c, &p);
                         c.request_repaint();
                         return;
@@ -590,10 +591,11 @@ impl App {
                 }
             }
         }
-        if self.password_only {
+        if self.login.is_some() {
             if self.password_dialog(c, &mut p) {
                 self.draft = Some(p)
             } else {
+                self.login = None;
                 self.test = None;
                 self.saving = false;
             }

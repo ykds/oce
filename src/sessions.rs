@@ -97,22 +97,35 @@ impl App {
             return true;
         }
         if !p.remember || p.encrypted.is_none() {
-            self.prompt(p.clone(), "请输入数据库密码");
+            self.prompt(p.clone(), auth::Login::Normal, "请输入数据库密码");
             return false;
         }
         if let Err(e) = p.unlock() {
-            // A failed Keychain read is not a database authentication failure.
-            self.sessions.errors.insert(
-                p.id.clone(),
-                (
-                    p.clone(),
-                    p.db.is_empty(),
-                    format!("读取密码失败，请重试或编辑连接。{e}"),
-                ),
-            );
+            self.unlock_failed(p, e);
             return false;
         }
         true
+    }
+
+    pub(super) fn unlock_failed(&mut self, p: &Profile, e: anyhow::Error) {
+        #[cfg(target_os = "macos")]
+        if e.is::<local_password::KeychainUnavailable>() {
+            self.prompt(
+                p.clone(),
+                auth::Login::Temporary,
+                "无法读取钥匙串，请输入数据库密码。",
+            );
+            return;
+        }
+        // A failed Keychain read is not a database authentication failure.
+        self.sessions.errors.insert(
+            p.id.clone(),
+            (
+                p.clone(),
+                p.db.is_empty(),
+                format!("读取密码失败，请重试或编辑连接。{e}"),
+            ),
+        );
     }
 
     pub fn connect(&mut self, c: &Context, p: Profile) {
@@ -213,7 +226,7 @@ impl App {
                         && self.closing.is_none()
                         && self.uninstall.is_none()
                     {
-                        self.prompt(retry, "请检查密码后重新连接");
+                        self.prompt(retry, auth::Login::Normal, "请检查密码后重新连接");
                     }
                 }
                 Err(e) => {
@@ -559,7 +572,7 @@ mod tests {
         assert!(app.draft.is_none() && !p.remember && p.password == "fixture");
         p.password.clear();
         assert!(!app.prepare_connection(&mut p));
-        assert!(app.password_only && app.draft.is_some());
+        assert!(app.login == Some(auth::Login::Normal) && app.draft.is_some());
     }
 
     #[test]

@@ -908,7 +908,11 @@ mod tests {
         app.list[0].encrypted = None;
         app.list[0].remember = false;
         app.open_favorite(&c, query);
-        assert!(app.password_only && app.draft.is_some() && app.favorites.pending.is_some());
+        assert!(
+            app.login == Some(auth::Login::Normal)
+                && app.draft.is_some()
+                && app.favorites.pending.is_some()
+        );
     }
 
     #[test]
