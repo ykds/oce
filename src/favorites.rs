@@ -789,17 +789,23 @@ impl App {
                         ui.add(self.brand.logo(q.engine, 21.));
                         ui.heading(title);
                     });
+                    let owner = q
+                        .profile(&self.list)
+                        .map_or("原连接不可用", |p| p.name.as_str());
+                    ui.add(
+                        Label::new(
+                            RichText::new(format!("{owner}   /   {}", q.database))
+                                .color(brand::muted(ui))
+                                .size(13.),
+                        )
+                        .truncate(),
+                    );
+                    ui.separator();
                     if delete {
                         ui.label(format!("将删除「{}」。已打开的查询标签会保留。", q.name));
                     } else {
-                        if template::structured(&q.sql) {
-                            ui.add(
-                                TextEdit::singleline(&mut q.group)
-                                    .hint_text("联合查询组名（选填）")
-                                    .char_limit(50),
-                            );
-                            ui.checkbox(&mut q.ai, "允许 MCP 在共享本库时列出并执行此模板");
-                        }
+                        ui.visuals_mut().extreme_bg_color = ui.visuals().faint_bg_color;
+                        ui.strong("收藏名称");
                         let mut name = TextEdit::singleline(&mut q.name)
                             .desired_width(f32::INFINITY)
                             .margin(8)
@@ -816,25 +822,30 @@ impl App {
                                 )));
                             name.state.store(ui.ctx(), name.response.id);
                         }
+                        if template::structured(&q.sql) {
+                            ui.label("联合查询组（选填）");
+                            ui.add(
+                                TextEdit::singleline(&mut q.group)
+                                    .desired_width(f32::INFINITY)
+                                    .margin(8)
+                                    .hint_text("填写相同组名，可一起执行")
+                                    .char_limit(50),
+                            );
+                            ui.checkbox(&mut q.ai, "允许 MCP 在共享本库时列出并执行此模板");
+                        }
                     }
-                    let owner = q
-                        .profile(&self.list)
-                        .map_or("原连接不可用", |p| p.name.as_str());
-                    ui.add(
-                        Label::new(
-                            RichText::new(format!("{owner}   /   {}", q.database))
-                                .color(brand::muted(ui))
-                                .size(13.),
-                        )
-                        .truncate(),
-                    );
                     if !lib.error.is_empty() {
                         ui.colored_label(ui.visuals().error_fg_color, &lib.error);
                     }
-                    ui.add_space(3.);
+                    ui.separator();
                     ui.horizontal(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            confirm = primary(ui, label).clicked() || (enter && !delete);
+                            confirm = if delete {
+                                ui.button(RichText::new(label).color(ui.visuals().error_fg_color))
+                                    .clicked()
+                            } else {
+                                primary(ui, label).clicked() || enter
+                            };
                             cancel = ui.button("取消").clicked();
                         });
                     });

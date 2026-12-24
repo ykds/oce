@@ -301,62 +301,159 @@ impl Activity {
         create: &mut bool,
         run: &mut bool,
     ) {
-        ui.horizontal(|ui| {
-            if ui.add_enabled(ready, Button::new("新建参数模板")).clicked() {
-                *create = true;
-            }
-        });
-        ui.weak(format!("先选库，再新建模板。编辑 filter 中的 {{{{参数名}}}}，按 {} 收藏。填写相同组名可在这里一次查询多个库。",Hotkey::Save.label(ui.ctx())));
-        ui.weak("切换工作台标签会同步当前库，已开启的 MCP 共享也会随之切换。");
-        let mut groups: Vec<_> = lib
-            .items
-            .iter()
-            .map(|q| q.group.as_str())
-            .filter(|s| !s.is_empty())
-            .collect();
-        groups.sort_unstable();
-        groups.dedup();
-        if !groups.is_empty() {
-            ComboBox::from_id_salt("group")
-                .selected_text(if self.group.is_empty() {
-                    "选择查询组"
-                } else {
-                    &self.group
-                })
-                .show_ui(ui, |ui| {
-                    for g in groups {
-                        if ui
-                            .selectable_value(&mut self.group, g.to_owned(), g)
-                            .changed()
-                        {
-                            self.form = Default::default();
-                            self.group_error.clear();
-                            for q in lib.items.iter().filter(|q| q.group == self.group) {
-                                if let Err(e) = self.form.add(&q.sql) {
-                                    self.group_error = e.to_string();
-                                }
-                            }
-                        }
-                    }
-                });
-            if !self.group.is_empty() {
-                let mut targets = vec![];
-                for q in lib.items.iter().filter(|q| q.group == self.group) {
-                    let owner = q.profile(list).map_or("已移除", |p| p.name.as_str());
-                    targets.push(format!("{owner}/{} · {}", q.database, q.name));
-                }
-                ScrollArea::vertical()
-                    .id_salt("targets")
-                    .max_height(110.)
-                    .show(ui, |ui| {
-                        for target in targets {
-                            ui.label(target);
-                        }
-                    });
-                self.form.fields(ui);
-                *run = ui.button("执行整组 · 分标签显示").clicked();
+        let muted = brand::muted(ui);
+        let accent = brand::accent(ui);
+        let mut groups = std::collections::BTreeMap::<&str, Vec<&Query>>::new();
+        for q in &lib.items {
+            if !q.group.is_empty() {
+                groups.entry(&q.group).or_default().push(q);
             }
         }
+        let hint = format!(
+            "在 filter 中用 {{{{参数名}}}} 标记变量，按 {} 收藏。",
+            Hotkey::Save.label(ui.ctx())
+        );
+        ui.add_space(6.);
+        if groups.is_empty() {
+            ui.strong("暂无查询组");
+            ui.label(RichText::new("收藏多个模板时填写相同的组名，即可一起查询。").color(muted));
+            ui.label(RichText::new(hint).color(muted).size(13.));
+            ui.add_space(8.);
+            ui.separator();
+            ui.horizontal(|ui| {
+                if !ready {
+                    ui.colored_label(muted, "请先连接并选择数据库");
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    *create = ui
+                        .add_enabled_ui(ready, |ui| primary(ui, "新建参数模板"))
+                        .inner
+                        .clicked();
+                });
+            });
+            return;
+        }
+        // Keep the action row stationary as the selection and parameter count change.
+        let height = 260.;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 16.;
+            ui.allocate_ui_with_layout(vec2(184., height), Layout::top_down(Align::Min), |ui| {
+                Frame::new()
+                    .fill(ui.visuals().faint_bg_color)
+                    .corner_radius(10.)
+                    .inner_margin(10)
+                    .show(ui, |ui| {
+                        ui.set_width(164.);
+                        ui.set_height(height - 20.);
+                        ui.label(RichText::new("查询组").size(13.).color(muted));
+                        ScrollArea::vertical()
+                            .id_salt("groups")
+                            .max_height(height - 90.)
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                for (&name, entries) in &groups {
+                                    let selected = self.group == name;
+                                    let text = RichText::new(name).color(if selected {
+                                        accent
+                                    } else {
+                                        ui.visuals().text_color()
+                                    });
+                                    let button = Button::new(text)
+                                        .truncate()
+                                        .selected(selected)
+                                        .corner_radius(7.);
+                                    let r = ui
+                                        .add_sized([ui.available_width(), 34.], button)
+                                        .on_hover_text(name);
+                                    if r.clicked() && !selected {
+                                        self.group = name.to_owned();
+                                        self.form = Default::default();
+                                        self.group_error.clear();
+                                        for q in entries {
+                                            if let Err(e) = self.form.add(&q.sql) {
+                                                self.group_error = e.to_string();
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+                            *create = ui
+                                .add_enabled(
+                                    ready,
+                                    Button::new(RichText::new("＋ 新建参数模板").color(accent))
+                                        .frame(false),
+                                )
+                                .on_hover_text(hint)
+                                .on_disabled_hover_text("请先连接并选择数据库")
+                                .clicked();
+                        });
+                    });
+            });
+            let size = vec2(ui.available_width(), height);
+            ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| {
+                ui.set_min_size(size);
+                let Some(targets) = groups.get(self.group.as_str()) else {
+                    workspace::empty(ui, "选择查询组", "从左侧选择一组，核对目标并填写参数。");
+                    return;
+                };
+                ui.strong(format!("查询目标 · {}", targets.len()));
+                ScrollArea::vertical()
+                    .id_salt(("targets", &self.group))
+                    .max_height(100.)
+                    .show(ui, |ui| {
+                        for q in targets {
+                            let owner = q.profile(list).map_or("已移除", |p| p.name.as_str());
+                            let source = format!("{owner} / {}", q.database);
+                            ui.horizontal(|ui| {
+                                let w = (ui.available_width() - ui.spacing().item_spacing.x) * 0.4;
+                                ui.allocate_ui_with_layout(
+                                    vec2(w, 22.),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.set_min_width(w);
+                                        ui.add(Label::new(&q.name).truncate())
+                                            .on_hover_text(&q.name);
+                                    },
+                                );
+                                ui.add(
+                                    Label::new(RichText::new(&source).size(13.).color(muted))
+                                        .truncate(),
+                                )
+                                .on_hover_text(source);
+                            });
+                        }
+                    });
+                ui.separator();
+                ui.push_id(&self.group, |ui| self.form.fields(ui, 86.));
+            });
+        });
+        if !self.group_error.is_empty() {
+            ui.add(
+                Label::new(RichText::new(&self.group_error).color(ui.visuals().error_fg_color))
+                    .truncate(),
+            )
+            .on_hover_text(&self.group_error);
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label("每个查询在独立标签中打开");
+                ui.label(
+                    RichText::new("切换标签会同步当前库及已开启的 MCP 共享。")
+                        .size(12.)
+                        .color(muted),
+                );
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                *run = ui
+                    .add_enabled_ui(groups.contains_key(self.group.as_str()), |ui| {
+                        primary(ui, "执行整组")
+                    })
+                    .inner
+                    .clicked();
+            });
+        });
     }
 }
 impl App {
@@ -394,16 +491,23 @@ impl App {
         let mut create = false;
         let a = &mut self.activity;
         let history = section == Section::History;
-        let mut modal = Modal::new(Id::new("activity"));
-        if history {
-            modal = modal.frame(
-                Frame::window(&c.style())
-                    .inner_margin(20)
-                    .corner_radius(14.),
-            );
-        }
+        let modal = Modal::new(Id::new("activity")).frame(
+            Frame::window(&c.style())
+                .inner_margin(20)
+                .corner_radius(14.),
+        );
         let response = modal.show(c, |ui| {
-            ui.set_width(if history { 548. } else { 476. });
+            let grouped = self.favorites.items.iter().any(|q| !q.group.is_empty());
+            ui.set_width(if history {
+                548.
+            } else if grouped {
+                568.
+            } else {
+                436.
+            });
+            if !history {
+                ui.spacing_mut().item_spacing.y = 7.;
+            }
             ui.horizontal(|ui| {
                 ui.heading(match section {
                     Section::History => "查询历史",
@@ -436,12 +540,8 @@ impl App {
                     &mut run,
                 ),
             }
-            let error = match section {
-                Section::History => a.history_error.as_str(),
-                Section::Templates => a.group_error.as_str(),
-            };
-            if !error.is_empty() {
-                ui.colored_label(ui.visuals().error_fg_color, error);
+            if history && !a.history_error.is_empty() {
+                ui.colored_label(ui.visuals().error_fg_color, &a.history_error);
             }
         });
         if run {
@@ -771,4 +871,85 @@ fn history_distinguishes_empty_filtered_and_matching_queries() {
         assert!(labels.iter().any(|s| s.contains(label)), "{label}");
     }
     assert_eq!(app.activity.entries.len(), 1);
+}
+
+#[test]
+fn template_group_selection_is_explicit_and_preserves_the_footer() {
+    let c = Context::default();
+    let mut app = App::new(&c);
+    app.activity = Activity {
+        open: Some(Section::Templates),
+        ..Default::default()
+    };
+    app.favorites.items.clear();
+    let draw = |app: &mut App, events| {
+        c.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 600.))),
+                events,
+                ..Default::default()
+            },
+            |c| app.activity_dialog(c),
+        )
+        .shapes
+        .into_iter()
+        .filter_map(|s| {
+            if let Shape::Text(t) = s.shape {
+                Some((
+                    t.galley.text().to_owned(),
+                    t.visual_bounding_rect().center(),
+                ))
+            } else {
+                None
+            }
+        })
+        .collect::<std::collections::HashMap<_, _>>()
+    };
+    draw(&mut app, vec![]);
+    let empty = draw(&mut app, vec![]);
+    assert!(empty.contains_key("新建参数模板") && empty.contains_key("暂无查询组"));
+    let mut p = Postgres.new_profile();
+    p.db = "app".into();
+    app.list = vec![p.clone()];
+    for i in 0..8 {
+        let t = Tab::new(
+            p.clone(),
+            format!("设备 {i}"),
+            r#"@query {"table":"devices","filter":{"id":"{{id}}"}}"#.into(),
+            String::new(),
+            None,
+            i,
+        );
+        let mut q = Query::capture(&t);
+        q.group = "设备排查".into();
+        app.favorites.items.push(q);
+    }
+    for _ in 0..3 {
+        draw(&mut app, vec![]);
+    }
+    let before = draw(&mut app, vec![]);
+    assert!(app.activity.group.is_empty());
+    let pos = before["设备排查"];
+    assert!(pos.y > before["查询组"].y && pos.y < before["＋ 新建参数模板"].y);
+    for pressed in [true, false] {
+        draw(
+            &mut app,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    draw(&mut app, vec![]);
+    let after = draw(&mut app, vec![]);
+    assert_eq!(app.activity.group, "设备排查");
+    assert!(after.contains_key("id") && after.contains_key("查询目标 · 8"));
+    assert!(before["执行整组"].distance(after["执行整组"]) < 2.);
+    assert!(after["执行整组"].y < 580.);
+    assert!(app.tabs.is_empty());
 }
