@@ -22,13 +22,15 @@ function Invoke-OceMirrorAction([string]$action) {
         if ($timer.Elapsed.TotalSeconds -gt 30) { throw "Frame timeout during $action" }
         Start-Sleep -Milliseconds 100
     }
-    $snapshot = Join-Path $work "$action.png"
+    $script:sequence++
+    $snapshot = Join-Path $work "$script:sequence-$action.png"
     [IO.File]::Move($frame, $snapshot)
     if ((Get-Item -LiteralPath $snapshot).Length -lt 1000) { throw "Invalid frame for $action" }
     Write-Host "Captured $action"
 }
+$script:sequence = 0
 try {
-    foreach ($action in 'capture','menu-quick','menu-main','close-window','escape','quit') {
+    foreach ($action in 'capture','history','escape','menu-quick','menu-main','hotkey','menu-main','close-window','escape','quit') {
         Invoke-OceMirrorAction $action
     }
     Write-Host 'Mirror actions completed. Inspect the snapshots and check the native windows manually.'

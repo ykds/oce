@@ -5,8 +5,6 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-#[cfg(all(target_os = "macos", not(any(test, feature = "mirror"))))]
-const SERVICE: &str = "local.oce.database";
 
 fn read_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     #[derive(Deserialize)]
@@ -24,23 +22,7 @@ fn read_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
         },
     }
 }
-// Explicit one-time cleanup only. Never read or write passwords in Keychain.
-#[cfg(target_os = "macos")]
-pub fn clear_legacy_keychain() -> Result<()> {
-    #[cfg(all(target_os = "macos", not(any(test, feature = "mirror"))))]
-    {
-        use security_framework::item::{ItemClass, ItemSearchOptions};
-        match ItemSearchOptions::new()
-            .class(ItemClass::generic_password())
-            .service(SERVICE)
-            .delete()
-        {
-            Err(e) if e.code() == -25300 => (),
-            result => result?,
-        }
-    }
-    Ok(())
-}
+
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Debug)]
 pub enum Engine {
     Postgres,
@@ -109,11 +91,36 @@ pub struct Profile {
     pub needs_password: bool,
     pub auth: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    encrypted: Option<Encrypted>,
+    pub(crate) encrypted: Option<Encrypted>,
     #[serde(skip)]
     pub password: String,
 }
 impl Profile {
+    pub fn has_saved_password(&self) -> bool {
+        self.needs_password && self.encrypted.is_some() && self.password.is_empty()
+    }
+
+    fn saved_profile<'a>(&self, list: &'a [Profile]) -> Result<&'a Profile> {
+        list.iter()
+            .find(|old| {
+                old.id == self.id && old.remember && old.needs_password && old.encrypted.is_some()
+            })
+            .ok_or_else(|| anyhow::anyhow!("已保存的密码不可用，请重新输入"))
+    }
+
+    pub fn resolve_password(&mut self, list: &[Profile]) -> Result<()> {
+        self.resolve_password_in(list, file().parent().unwrap())
+    }
+
+    fn resolve_password_in(&mut self, list: &[Profile], dir: &Path) -> Result<()> {
+        if self.has_saved_password() {
+            let mut old = self.saved_profile(list)?.clone();
+            old.unlock_in(dir)?;
+            self.password = old.password;
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(!self.name.trim().is_empty(), "请输入连接名");
         self.check_nodes()
@@ -127,10 +134,8 @@ impl Profile {
             let secret = self
                 .encrypted
                 .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("请重新输入一次密码，保存后将使用本地加密文件"))?;
-            self.password = secret
-                .open(self, dir)
-                .map_err(|_| anyhow::anyhow!("无法解密本地密码，请重新输入"))?;
+                .ok_or_else(|| anyhow::anyhow!("请重新输入一次密码后保存"))?;
+            self.password = secret.open(self, dir)?;
         }
         Ok(())
     }
@@ -191,12 +196,25 @@ fn persist(list: &mut Vec<Profile>, p: &Profile, delete: bool, f: PathBuf) -> Re
         p.validate()?;
         let mut entry = p.clone();
         entry.needs_password = p.needs_password || !p.password.is_empty();
-        entry.remember &= !p.password.is_empty();
-        entry.encrypted = if entry.remember {
-            Some(Encrypted::seal(p, dir)?)
+        if entry.remember && p.has_saved_password() {
+            let old = p.saved_profile(list)?;
+            // Only an unchanged authenticated binding can reuse ciphertext verbatim.
+            if Encrypted::same_binding(old, p)? {
+                entry.encrypted = old.encrypted.clone();
+            } else {
+                entry.resolve_password_in(list, dir)?;
+                entry.encrypted = Some(Encrypted::seal(&entry, dir, false)?);
+            }
+        } else if entry.remember && !p.password.is_empty() {
+            entry.encrypted = Some(Encrypted::seal(
+                p,
+                dir,
+                !list.iter().any(|v| v.encrypted.is_some()),
+            )?);
         } else {
-            None
-        };
+            entry.remember = false;
+            entry.encrypted = None;
+        }
         entry.password = String::new();
         next.insert(index.unwrap_or(next.len()), entry);
     }
@@ -228,6 +246,61 @@ fn legacy_modes_and_plaintext_exclusion() {
         assert_eq!(saved["remember"], expected);
         assert!(saved.get("password").is_none());
     }
+}
+
+#[test]
+fn editing_saved_name_preserves_ciphertext_without_key() -> Result<()> {
+    let mut p = Postgres.new_profile();
+    let dir = std::env::temp_dir().join(format!("oce-rename-{}", p.id));
+    let path = dir.join("profiles.json");
+    let mut list = vec![];
+    p.password = "fixture".into();
+    persist(&mut list, &p, false, path.clone())?;
+    let mut draft = list[0].clone();
+    let original = serde_json::to_value(&draft.encrypted)?;
+    draft.name = "renamed".into();
+    fs::rename(dir.join(KEY_FILE), dir.join("locked"))?;
+    persist(&mut list, &draft, false, path.clone())?;
+    fs::rename(dir.join("locked"), dir.join(KEY_FILE))?;
+    let mut saved = serde_json::from_slice::<Vec<Profile>>(&fs::read(&path)?)?.remove(0);
+    clear_directory(&dir)?;
+    assert!(saved.remember && saved.needs_password && saved.name == "renamed");
+    assert_eq!(original, serde_json::to_value(saved.encrypted.take())?);
+    Ok(())
+}
+
+#[test]
+fn editing_saved_endpoint_rebinds_only_after_successful_unlock() -> Result<()> {
+    let mut p = Postgres.new_profile();
+    let dir = std::env::temp_dir().join(format!("oce-rebind-{}", p.id));
+    let path = dir.join("profiles.json");
+    let mut list = vec![];
+    p.password = "fixture".into();
+    persist(&mut list, &p, false, path.clone())?;
+    let before = fs::read(&path)?;
+    let mut draft = list[0].clone();
+    draft.host = "another.test".into();
+    fs::rename(dir.join(KEY_FILE), dir.join("locked"))?;
+    assert!(persist(&mut list, &draft, false, path.clone()).is_err());
+    assert!(list[0].host == p.host && fs::read(&path)? == before);
+    fs::rename(dir.join("locked"), dir.join(KEY_FILE))?;
+    persist(&mut list, &draft, false, path.clone())?;
+    let mut saved = list[0].clone();
+    saved.unlock_in(&dir)?;
+    assert!(saved.password == p.password && saved.host == draft.host);
+    saved.host = p.host;
+    assert!(saved.unlock_in(&dir).is_err());
+    draft.password = "replacement".into();
+    draft.resolve_password_in(&list, &dir)?;
+    persist(&mut list, &draft, false, path.clone())?;
+    let mut saved = list[0].clone();
+    saved.unlock_in(&dir)?;
+    assert!(saved.password == "replacement");
+    let mut forget = list[0].clone();
+    forget.remember = false;
+    persist(&mut list, &forget, false, path)?;
+    assert!(!list[0].remember && list[0].encrypted.is_none() && list[0].needs_password);
+    clear_directory(&dir)
 }
 
 #[test]
@@ -282,7 +355,10 @@ fn credential_lifecycle() -> Result<()> {
 }
 
 pub fn clear_local_data() -> Result<()> {
-    clear_directory(file().parent().unwrap())
+    let path = file();
+    let dir = path.parent().unwrap();
+    crate::local_password::remove_master(dir)?;
+    clear_directory(dir)
 }
 fn clear_directory(dir: &std::path::Path) -> Result<()> {
     if dir.try_exists()? {
@@ -303,6 +379,7 @@ fn clear_directory(dir: &std::path::Path) -> Result<()> {
         let temporary = name
             .strip_prefix("profiles.")
             .or_else(|| name.strip_prefix("favorites."))
+            .or_else(|| name.strip_prefix("history."))
             .or_else(|| name.strip_prefix("shortcut."))
             .or_else(|| name.strip_prefix("mcp-permissions."))
             .or_else(|| name.strip_prefix("guard-codex."))
@@ -312,6 +389,7 @@ fn clear_directory(dir: &std::path::Path) -> Result<()> {
             .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()));
         if name == "profiles.json"
             || name == "favorites.json"
+            || name == "history.json"
             || name == KEY_FILE
             || matches!(
                 name.as_ref(),
@@ -338,6 +416,8 @@ fn cleanup_is_scoped_and_repeatable() -> Result<()> {
     let dir = std::env::temp_dir().join(format!("oce-test-{}", p.id));
     persist(&mut vec![], &p, false, dir.join("profiles.json"))?;
     fs::write(dir.join("profiles.432.tmp"), "")?;
+    fs::write(dir.join("history.json"), "[]")?;
+    fs::write(dir.join("history.432.tmp"), "")?;
     fs::write(dir.join("favorites.json"), "[]")?;
     fs::write(dir.join("favorites.432.tmp"), "")?;
     fs::write(dir.join("theme"), "dark")?;
@@ -491,13 +571,16 @@ pub(crate) fn atomic_write(f: &Path, data: &[u8]) -> Result<()> {
     save
 }
 
-pub fn load_shortcut() -> Option<crate::shortcut::Shortcut> {
-    let value: crate::shortcut::Shortcut =
-        serde_json::from_slice(&fs::read(file().with_file_name("shortcut.json")).ok()?).ok()?;
-    value.valid().then_some(value)
+pub fn load_shortcut() -> Result<crate::shortcut::Bindings> {
+    let path = file().with_file_name("shortcut.json");
+    if !path.try_exists()? {
+        return Ok(Default::default());
+    }
+    let value: crate::shortcut::Bindings = serde_json::from_slice(&fs::read(path)?)?;
+    value.validate().map_err(anyhow::Error::msg)?;
+    Ok(value)
 }
-
-pub fn save_shortcut(value: crate::shortcut::Shortcut) -> Result<()> {
+pub fn save_shortcut(value: &crate::shortcut::Bindings) -> Result<()> {
     let path = file().with_file_name("shortcut.json");
     let dir = path.parent().unwrap();
     private_dir(dir)?;

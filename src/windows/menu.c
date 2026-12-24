@@ -162,7 +162,8 @@ static RECT work_area(float *scale) {
     HMONITOR screen = quick && IsWindowVisible(quick)
         ? MonitorFromWindow(quick, MONITOR_DEFAULTTONEAREST)
         : MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO info = {sizeof(info)};
+    MONITORINFO info = {0};
+    info.cbSize = sizeof(info);
     GetMonitorInfoW(screen, &info);
     UINT x = 96, y = 96;
     GetDpiForMonitor(screen, MDT_EFFECTIVE_DPI, &x, &y);

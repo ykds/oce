@@ -3127,6 +3127,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "cc",
+ "chrono",
  "eframe",
  "futures-util",
  "image",
@@ -3148,6 +3149,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "toml_edit",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

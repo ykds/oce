@@ -110,3 +110,63 @@ fn rejects_additional_readers() -> Result<()> {
     std::fs::remove_dir(dir)?;
     Ok(())
 }
+
+// Downloads can be redirected to another drive or a localized folder.
+pub fn downloads() -> Option<std::path::PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, ptr};
+    use windows_sys::Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath},
+    };
+    let mut path = ptr::null_mut();
+    unsafe {
+        let status = SHGetKnownFolderPath(&FOLDERID_Downloads, 0, ptr::null_mut(), &mut path);
+        if path.is_null() {
+            return None;
+        }
+        let result = (status >= 0).then(|| {
+            let mut len = 0;
+            while *path.add(len) != 0 {
+                len += 1;
+            }
+            OsString::from_wide(std::slice::from_raw_parts(path, len)).into()
+        });
+        CoTaskMemFree(path.cast());
+        result
+    }
+}
+
+// Exports live outside the protected OCE directory. Set the ACL at creation.
+pub fn create_export(path: &Path) -> Result<File> {
+    use std::{os::windows::io::FromRawHandle, ptr};
+    use windows_sys::Win32::{
+        Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL},
+    };
+    let mut wide: Vec<_> = path.as_os_str().encode_wide().collect();
+    ensure!(!wide.contains(&0), "导出路径含空字符");
+    wide.push(0);
+    let attrs = unsafe { oce_attributes() };
+    ensure!(!attrs.is_null(), "无法限制导出文件访问权限");
+    let result = unsafe {
+        let handle = CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            attrs.cast(),
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            ptr::null_mut(),
+        );
+        let result = if handle == INVALID_HANDLE_VALUE {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(File::from_raw_handle(handle))
+        };
+        oce_release(attrs);
+        result
+    };
+    let file = result?;
+    verify(&file)?;
+    Ok(file)
+}

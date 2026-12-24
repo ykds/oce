@@ -4,7 +4,7 @@ mod json;
 mod protection;
 pub use agents::{Agent, Target, registered, scan};
 use anyhow::{Result, bail, ensure};
-pub use protection::{Coverage, Guard, GuardStatus};
+pub use protection::LegacyGuard;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -203,7 +203,7 @@ pub fn remove_current() -> Result<()> {
                 r.apply(true)?;
             }
             if agents::ALL.contains(&agent) && matches!(r.state, Status::Available) {
-                Guard::new(agent)?.apply(true)?;
+                LegacyGuard::new(agent)?.restore()?;
             }
             Ok(())
         });
@@ -237,6 +237,20 @@ mod tests {
         assert_eq!(at("OCE")?.state, Status::Installed);
         current.apply(true)?;
         assert!(read(&path)?.trim().is_empty());
+        for permissions in [
+            "sandbox_mode = 'workspace-write'\napproval_policy = 'on-request'\n",
+            "default_permissions = 'team'\n[permissions.team]\nextends = ':workspace'\n",
+            "default_permissions = 'team'\n[permissions.team.filesystem]\n'/custom' = 'deny'\n",
+        ] {
+            fs::write(&path, permissions)?;
+            let mut registration = at("OCE")?;
+            registration.apply(false)?;
+            let mut doc = parse(&read(&path)?)?;
+            assert!(doc.remove("mcp_servers").is_some());
+            assert_eq!(doc.to_string(), permissions);
+            registration.apply(true)?;
+            assert_eq!(read(&path)?.trim_end(), permissions.trim_end());
+        }
         let other = "# preserved\n[mcp_servers.other]\ncommand = 'other'\n";
         fs::write(&path, other)?;
         current.apply(false)?;

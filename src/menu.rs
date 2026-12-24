@@ -76,7 +76,7 @@ impl Menu {
         }
         #[cfg(target_os = "macos")]
         let _ = result;
-        let recorder = shortcut::Recorder::new();
+        let recorder = shortcut::Recorder::new(c);
         let enabled = config::menu_enabled();
         unsafe { oce_icon(enabled, brand::ICON.as_ptr(), brand::ICON.len()) }
 
@@ -137,9 +137,7 @@ impl Menu {
         if button.clicked() {
             ui.memory_mut(|m| m.toggle_popup(id));
         }
-        if !ui.memory(|m| m.is_popup_open(id))
-            || ui.input(|i| i.events.contains(&Event::WindowFocused(false)))
-        {
+        if self.recorder.recording() && !self.recorder.open && !ui.memory(|m| m.is_popup_open(id)) {
             self.recorder.cancel();
         }
         button.rect.min.y -= 6.;
@@ -160,7 +158,11 @@ impl Menu {
                 } else {
                     "自定义"
                 };
-                for (title, detail) in [("MCP 权限", summary), ("MCP 客户端", "管理")] {
+                for (title, detail) in [
+                    ("快捷键", "自定义"),
+                    ("MCP 权限", summary),
+                    ("MCP 客户端", "管理"),
+                ] {
                     let (row, button) =
                         ui.allocate_exact_size(vec2(ui.available_width(), 32.), Sense::click());
                     button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, title));
@@ -192,7 +194,12 @@ impl Menu {
                         Stroke::new(1.4_f32, brand::accent(ui)),
                     );
                     if button.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                        if title == "MCP 权限" {
+                        if title == "快捷键" {
+                            if self.recorder.recording() {
+                                self.recorder.cancel();
+                            }
+                            self.recorder.open = true;
+                        } else if title == "MCP 权限" {
                             self.permissions = Some(permissions);
                         } else {
                             self.integration = Some(Integration::new());

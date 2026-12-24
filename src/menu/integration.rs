@@ -1,10 +1,9 @@
 use super::*;
-use mcp::install::{self, Coverage, GuardStatus, Status::*, Target};
+use mcp::install::{self, Status::*, Target};
 
 struct Row {
     target: Target,
     selected: bool,
-    protected: Result<GuardStatus, String>,
     error: Option<String>,
 }
 impl Row {
@@ -17,27 +16,7 @@ impl Row {
     fn changed(&self) -> bool {
         self.selected != self.registered()
     }
-    fn migrate(&self) -> bool {
-        self.protected.as_ref().is_ok_and(|state| state.migration)
-    }
-    fn pending(&self, protect: bool) -> bool {
-        self.changed()
-            || (protect
-                && (self.migrate()
-                    || (self.selected
-                        && self.target.detected
-                        && self.protected.as_ref().is_ok_and(|state| state.pending))))
-    }
-    fn apply(&mut self, protect: bool) -> anyhow::Result<()> {
-        if protect && (self.selected || self.migrate()) {
-            let guard = install::Guard::new(self.target.agent)?;
-            guard.apply(false)?;
-            self.protected = guard.status().map_err(|e| e.to_string());
-            anyhow::ensure!(
-                self.protected.as_ref().is_ok_and(|s| !s.pending),
-                "请重新检测目录规则"
-            );
-        }
+    fn apply(&mut self) -> anyhow::Result<()> {
         if self.changed()
             && let Ok(reg) = &mut self.target.registration
         {
@@ -45,7 +24,7 @@ impl Row {
         }
         Ok(())
     }
-    fn draw(&mut self, ui: &mut Ui, protect: bool) {
+    fn draw(&mut self, ui: &mut Ui) {
         let t = &self.target;
         let status = t.registration.as_ref().ok().map(|r| &r.state);
         let changeable = self.registered()
@@ -97,7 +76,7 @@ impl Row {
             FontId::proportional(14.),
             if changeable { ink } else { muted },
         );
-        let dot = left + vec2(161., 0.);
+        let dot = left + vec2(211., 0.);
         p.circle_filled(
             dot,
             3.,
@@ -117,27 +96,6 @@ impl Row {
             },
             FontId::proportional(12.),
             muted,
-        );
-        let (label, tint) = match &self.protected {
-            Ok(s) if s.migration => ("待恢复", accent),
-            Ok(s) if s.coverage == Coverage::Unavailable && t.detected => {
-                ("未覆盖", ui.visuals().warn_fg_color)
-            }
-            Ok(s) if !s.pending && s.coverage == Coverage::Partial => {
-                ("部分保护", ui.visuals().warn_fg_color)
-            }
-            Ok(s) if !s.pending => ("已配置", green),
-            Err(_) if t.detected => ("需检查", ui.visuals().warn_fg_color),
-            _ if self.selected && protect && t.detected => ("待保护", accent),
-            _ if self.registered() => ("未配置", ui.visuals().warn_fg_color),
-            _ => ("—", muted),
-        };
-        p.text(
-            left + vec2(274., 0.),
-            Align2::LEFT_CENTER,
-            label,
-            FontId::proportional(12.),
-            tint,
         );
         let (text, color) = match status {
             _ if self.error.is_some() => ("更改失败", ui.visuals().error_fg_color),
@@ -160,25 +118,6 @@ impl Row {
             color,
         );
         let mut tip = format!("MCP  {}", t.file.display());
-        if let Ok(guard) = install::Guard::new(t.agent) {
-            tip.push_str(&format!("\n保护  {}", guard.path().display()));
-        }
-        if let Ok(s) = &self.protected {
-            if s.migration {
-                tip.push_str("\n将撤回旧版 OCE 添加的全局设置，保留用户设置。");
-            }
-            match s.coverage {
-                Coverage::Unavailable => {
-                    tip.push_str("\n当前权限模式无法单独追加目录规则，保持原设置。")
-                }
-                Coverage::Partial => {
-                    tip.push_str("\n文件工具受到限制，沙箱外的命令仍可能读取凭据。")
-                }
-                Coverage::Configured => {
-                    tip.push_str("\n仅配置 OCE 目录拒读规则，实际效果取决于当前会话。")
-                }
-            }
-        }
         if t.agent == install::Agent::AgyCli {
             tip.push_str("\n与 Antigravity 桌面版共用 MCP 配置。");
         }
@@ -186,8 +125,6 @@ impl Row {
             tip.push_str(&format!("\n{error}"))
         } else if let Err(e) = &t.registration {
             tip.push_str(&format!("\n{e}"))
-        } else if let Err(e) = &self.protected {
-            tip.push_str(&format!("\n{e}"));
         } else if let Some(Moved(path)) = status {
             tip.push_str(&format!("\n将替换原路径 {path}"))
         } else if !t.detected {
@@ -226,75 +163,6 @@ fn draw_check(p: &Painter, mid: Pos2, selected: bool, changeable: bool, muted: C
     }
 }
 
-fn protection_card(ui: &mut Ui, enabled: &mut bool, migration: bool) -> bool {
-    let (rect, mut response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), 68.), Sense::click());
-    if response.clicked() {
-        *enabled = !*enabled;
-        response.mark_changed();
-    }
-    response
-        .widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, *enabled, "保护凭据目录"));
-    let muted = brand::muted(ui);
-    let color = if *enabled { brand::accent(ui) } else { muted };
-    let p = ui.painter();
-    p.rect_filled(
-        rect,
-        11.,
-        color.gamma_multiply(if response.hovered() { 0.105 } else { 0.065 }),
-    );
-    let center = rect.left_center() + vec2(26., 0.);
-    let stroke = Stroke::new(1.6_f32, color);
-    let outline = [
-        (0., -11.),
-        (9., -7.),
-        (9., 0.),
-        (7., 5.),
-        (4., 8.),
-        (0., 11.),
-        (-4., 8.),
-        (-7., 5.),
-        (-9., 0.),
-        (-9., -7.),
-    ];
-    p.add(Shape::closed_line(
-        outline.map(|(x, y)| center + vec2(x, y)).to_vec(),
-        stroke,
-    ));
-    p.circle_filled(center - vec2(0., 2.), 2., color);
-    p.line_segment([center, center + vec2(0., 3.)], stroke);
-    let label = rect.left_center() + vec2(49., 0.);
-    p.text(
-        label - vec2(0., 11.),
-        Align2::LEFT_CENTER,
-        "保护凭据目录",
-        FontId::proportional(14.),
-        ui.visuals().text_color(),
-    );
-    let hint = if *enabled && migration {
-        "撤回旧版 OCE 的全局设置，按原权限模式限制目录读取。"
-    } else if *enabled {
-        "限制客户端读取 OCE 目录，应用后请重启客户端。"
-    } else {
-        "本次不添加保护规则，已有规则保留。"
-    };
-    p.text(
-        label + vec2(0., 11.),
-        Align2::LEFT_CENTER,
-        hint,
-        FontId::proportional(12.),
-        muted,
-    );
-    draw_check(
-        p,
-        rect.right_center() - vec2(21., 0.),
-        *enabled,
-        true,
-        muted,
-    );
-    response.on_hover_cursor(CursorIcon::PointingHand).changed()
-}
-
 fn details(ui: &mut Ui) {
     let button = ui
         .add(Button::new(RichText::new("查看说明").size(12.).color(brand::accent(ui))).frame(false))
@@ -317,14 +185,6 @@ fn details(ui: &mut Ui) {
                     "勾选客户端以注册，取消勾选以移除。读写范围可在「MCP 权限」中调整。",
                 ),
                 (
-                    "目录保护",
-                    "「部分保护」表示终端仍可能读取凭据。「未覆盖」表示当前模式无法单独限制目录。「已配置」仅表示规则已写入。",
-                ),
-                (
-                    "Codex",
-                    "标准 workspace-write 将切换为继承工作区权限的用户级模板，禁止访问 OCE 目录。",
-                ),
-                (
                     "AGY CLI",
                     "与 Antigravity 桌面版共用 MCP 配置，注册和移除会同时影响两端。",
                 ),
@@ -342,7 +202,7 @@ pub struct Integration {
     rows: Vec<Row>,
     message: String,
     sync: bool,
-    protect: bool,
+    credentials: Credentials,
 }
 impl Integration {
     pub(super) fn new() -> Self {
@@ -352,9 +212,6 @@ impl Integration {
                     .into_iter()
                     .map(|target| {
                         let mut row = Row {
-                            protected: install::Guard::new(target.agent)
-                                .and_then(|g| g.status())
-                                .map_err(|e| e.to_string()),
                             target,
                             selected: false,
                             error: None,
@@ -367,14 +224,14 @@ impl Integration {
                 Self {
                     rows,
                     sync: true,
-                    protect: true,
+                    credentials: Credentials::new(),
                     message: String::new(),
                 }
             }
             Err(e) => Self {
                 rows: Vec::new(),
                 sync: true,
-                protect: true,
+                credentials: Credentials::new(),
                 message: e.to_string(),
             },
         }
@@ -390,8 +247,8 @@ impl Integration {
         self.sync = true;
         let mut failed = 0;
         for row in &mut self.rows {
-            if row.pending(self.protect) {
-                row.error = row.apply(self.protect).err().map(|e| e.to_string());
+            if row.changed() {
+                row.error = row.apply().err().map(|e| e.to_string());
                 failed += usize::from(row.error.is_some());
             }
         }
@@ -436,7 +293,7 @@ impl Integration {
         ui.add_space(10.);
         ui.spacing_mut().item_spacing.y = 2.;
         let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.), Sense::hover());
-        for (offset, text) in [(12., "客户端"), (157., "检测"), (274., "目录保护")] {
+        for (offset, text) in [(12., "客户端"), (207., "检测")] {
             ui.painter().text(
                 head.left_center() + vec2(offset, 0.),
                 Align2::LEFT_CENTER,
@@ -461,21 +318,20 @@ impl Integration {
         ScrollArea::vertical().max_height(max).show(ui, |ui| {
             for row in &mut self.rows {
                 let was = row.selected;
-                row.draw(ui, self.protect);
+                row.draw(ui);
                 if row.selected != was {
                     self.message.clear()
                 }
             }
         });
-        ui.add_space(10.);
-        if protection_card(ui, &mut self.protect, self.rows.iter().any(Row::migrate)) {
-            self.message.clear();
-            for row in &mut self.rows {
-                row.error = None;
-            }
+        if self.credentials.pending() || !self.credentials.message.is_empty() {
+            ui.add_space(8.);
+            ui.separator();
+            ui.add_enabled_ui(count == 0, |ui| self.credentials.show(ui))
+                .response
+                .on_disabled_hover_text("请先处理待更改项");
         }
         ui.add_space(14.);
-        let count = self.rows.iter().filter(|r| r.pending(self.protect)).count();
         ui.horizontal(|ui| {
             ui.set_min_height(30.);
             let msg = if !self.message.is_empty() {
@@ -508,5 +364,196 @@ impl Integration {
             .inner
         })
         .inner
+    }
+}
+
+use crate::local_password::{self, Mode, VAULT_NAME};
+use install::Agent;
+
+#[derive(Clone, Copy)]
+enum Change {
+    Migrate,
+    Restore(Agent),
+}
+
+struct Credentials {
+    mode: Result<Mode, String>,
+    confirmation: Option<Change>,
+    message: String,
+    available: Vec<(Agent, Result<(), String>)>,
+}
+
+impl Credentials {
+    fn new() -> Self {
+        let available = [Agent::Codex, Agent::ClaudeCode, Agent::AgyCli]
+            .into_iter()
+            .filter_map(|agent| {
+                let state = install::LegacyGuard::new(agent)
+                    .and_then(|g| g.can_restore())
+                    .map_err(|e| e.to_string());
+                match state {
+                    Ok(false) => None,
+                    other => Some((agent, other.map(|_| ()))),
+                }
+            })
+            .collect();
+        Self {
+            mode: local_password::mode().map_err(|e| e.to_string()),
+            confirmation: None,
+            message: String::new(),
+            available,
+        }
+    }
+
+    fn apply(change: Change) -> anyhow::Result<String> {
+        match change {
+            Change::Migrate => {
+                local_password::migrate_local()?;
+                Ok("主密钥已迁移，客户端权限保持原样。".into())
+            }
+            Change::Restore(agent) => {
+                local_password::verify_protected()?;
+                let guard = install::LegacyGuard::new(agent)?;
+                anyhow::ensure!(guard.can_restore()?, "未找到仍匹配的 OCE 规则");
+                guard.restore()?;
+                Ok(format!("已撤回 OCE 添加的规则，请重启 {}。", agent.name()))
+            }
+        }
+    }
+
+    fn pending(&self) -> bool {
+        !matches!(self.mode, Ok(Mode::Empty | Mode::Keychain)) || !self.available.is_empty()
+    }
+
+    fn show(&mut self, ui: &mut Ui) {
+        ui.spacing_mut().item_spacing.y = 6.;
+        if let Some(change) = self.confirmation {
+            let action = match change {
+                Change::Migrate => {
+                    ui.label(format!("将本机所有连接共用的主密钥移入 {VAULT_NAME}？"));
+                    ui.label("成功后 password.key 只保存索引。旧版 OCE 将无法读取这些密码。请先关闭其他副本。");
+                    #[cfg(target_os = "macos")]
+                    ui.label("重新签名或更新后可能需要再次授权。");
+                    "确认迁移"
+                }
+                Change::Restore(agent) => {
+                    ui.label(format!("撤回 OCE 为 {} 添加的目录保护规则？", agent.name()));
+                    ui.label("MCP 注册和数据库权限不变。该客户端可能读取连接信息、收藏和查询历史。不会更改主密钥。");
+                    "确认撤回"
+                }
+            };
+            ui.horizontal(|ui| {
+                if ui.button("取消").clicked() {
+                    self.confirmation = None;
+                }
+                if ui.button(action).clicked() {
+                    let result = Self::apply(change);
+                    *self = Self::new();
+                    self.message = result.unwrap_or_else(|e| format!("操作未完成。{e}"));
+                }
+            });
+            return;
+        }
+        match &self.mode {
+            Ok(Mode::Empty | Mode::Keychain) => {}
+            Ok(Mode::File) => {
+                ui.label(format!("主密钥仍保存在本地文件，建议迁移到 {VAULT_NAME}。"));
+                if ui
+                    .button(if cfg!(target_os = "windows") {
+                        "迁移到凭据管理器…"
+                    } else {
+                        "迁移到钥匙串…"
+                    })
+                    .clicked()
+                {
+                    self.confirmation = Some(Change::Migrate);
+                }
+            }
+            Err(e) => {
+                ui.colored_label(ui.visuals().error_fg_color, e);
+            }
+        }
+        if !self.available.is_empty() {
+            ui.strong("撤回旧版目录保护");
+            ui.weak(if matches!(self.mode, Ok(Mode::File)) {
+                "请先迁移本地密钥，再撤回旧规则。"
+            } else {
+                "只撤回旧版 OCE 添加且仍匹配的规则。"
+            });
+        }
+        for (agent, state) in &self.available {
+            ui.horizontal(|ui| {
+                ui.label(agent.name());
+                match state {
+                    Ok(()) => {
+                        if ui
+                            .add_enabled(
+                                matches!(self.mode, Ok(Mode::Keychain | Mode::Empty)),
+                                Button::new("撤回目录保护…"),
+                            )
+                            .clicked()
+                        {
+                            self.confirmation = Some(Change::Restore(*agent));
+                        }
+                    }
+                    Err(e) => {
+                        ui.colored_label(ui.visuals().warn_fg_color, e);
+                    }
+                }
+            });
+        }
+        if !self.message.is_empty() {
+            ui.label(&self.message);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_unresolved_legacy_items_need_attention() {
+        let mut panel = Credentials {
+            mode: Ok(Mode::Empty),
+            available: vec![],
+            confirmation: None,
+            message: String::new(),
+        };
+        assert!(!panel.pending());
+        panel.mode = Ok(Mode::File);
+        assert!(panel.pending());
+        panel.mode = Ok(Mode::Keychain);
+        assert!(!panel.pending());
+        panel.available.push((Agent::Codex, Ok(())));
+        assert!(panel.pending());
+        panel.available.clear();
+        assert!(!panel.pending());
+        panel.mode = Err("索引损坏".into());
+        assert!(panel.pending());
+    }
+
+    #[test]
+    fn registration_only_shows_mcp_controls() {
+        let ctx = Context::default();
+        let mut panel = Integration::new();
+        panel.credentials.mode = Ok(Mode::Keychain);
+        panel.credentials.available.clear();
+        let output = ctx.run(Default::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                panel.contents(ui);
+            });
+        });
+        let labels: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert!(labels.contains(&"MCP 注册"));
+        assert!(!labels.contains(&"凭据管理"));
+        assert!(!labels.iter().any(|s| s.contains("保护")));
     }
 }

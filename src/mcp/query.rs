@@ -10,7 +10,7 @@ use std::time::Duration;
 
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct Query {
+pub(crate) struct Query {
     pub table: String,
     pub schema: String,
     fields: Vec<String>,
@@ -39,10 +39,43 @@ pub(super) fn literal(v: &Value) -> Result<String> {
     }
 }
 impl Query {
+    pub(crate) fn validate(&self, p: &Profile) -> Result<()> {
+        ensure!(
+            (1..=200).contains(&self.limit()) && self.offset <= 1000000,
+            "limit 应为 1 到 200，offset 最多 1000000"
+        );
+        ensure!(
+            !self.count || (self.sort.is_empty() && self.offset == 0 && self.fields.is_empty()),
+            "count 不能与排序、偏移或字段列表组合"
+        );
+        ensure!(
+            !self.descending || !self.sort.is_empty(),
+            "descending 需要 sort"
+        );
+        let mongo = p.engine == MongoDB;
+        let field = |s: &str| {
+            if mongo {
+                s.split('.').all(valid)
+            } else {
+                valid(s)
+            }
+        };
+        ensure!(
+            self.fields.iter().all(|s| field(s)) && (self.sort.is_empty() || field(&self.sort)),
+            "无效字段名"
+        );
+        Ok(())
+    }
     fn limit(&self) -> u32 {
         self.limit.unwrap_or(30)
     }
+    pub(crate) fn desktop_sql(&self, p: &Profile) -> Result<String> {
+        self.statement(p, 0)
+    }
     fn sql(&self, p: &Profile) -> Result<String> {
+        self.statement(p, 1)
+    }
+    fn statement(&self, p: &Profile, extra: u32) -> Result<String> {
         ensure!(self.pipeline.is_none(), "pipeline 仅限 MongoDB");
         let ident = |s: &str| -> Result<String> {
             ensure!(valid(s), "无效标识符");
@@ -108,13 +141,16 @@ impl Query {
                 if self.descending { "DESC" } else { "ASC" }
             ))
         }
-        sql.push_str(&format!(" LIMIT {}", self.limit() + 1));
+        sql.push_str(&format!(" LIMIT {}", self.limit() + extra));
         if self.offset > 0 {
             sql.push_str(&format!(" OFFSET {}", self.offset))
         }
         Ok(sql)
     }
-    fn stages(&self) -> Result<Vec<mongodb::bson::Document>> {
+    pub(crate) fn stages(&self) -> Result<Vec<mongodb::bson::Document>> {
+        self.pipeline_stages(0)
+    }
+    fn pipeline_stages(&self, extra: i64) -> Result<Vec<mongodb::bson::Document>> {
         use mongodb::bson::{Document, doc};
         fn check(v: &Value) -> Result<()> {
             match v {
@@ -193,7 +229,7 @@ impl Query {
         if self.offset > 0 {
             result.push(doc! {"$skip":self.offset as i64})
         }
-        result.push(doc! {"$limit":self.limit() as i64+1});
+        result.push(doc! {"$limit":self.limit() as i64+extra});
         if !self.fields.is_empty() {
             let mut fields = doc! {"_id":0};
             for field in &self.fields {
@@ -239,28 +275,9 @@ impl Client {
     }
 }
 pub(super) async fn execute(p: &Profile, q: Query, cache: &mut Option<Client>) -> Result<Value> {
-    ensure!(
-        (1..=200).contains(&q.limit()) && q.offset <= 1000000,
-        "limit 应为 1 到 200，offset 最多 1000000"
-    );
-    ensure!(
-        !q.count || (q.sort.is_empty() && q.offset == 0 && q.fields.is_empty()),
-        "count 不能与排序、偏移或字段列表组合"
-    );
-    ensure!(!q.descending || !q.sort.is_empty(), "descending 需要 sort");
+    q.validate(p)?;
     let mongo = p.engine == MongoDB;
-    let field = |s: &str| {
-        if mongo {
-            s.split('.').all(valid)
-        } else {
-            valid(s)
-        }
-    };
-    ensure!(
-        q.fields.iter().all(|s| field(s)) && (q.sort.is_empty() || field(&q.sort)),
-        "无效字段名"
-    );
-    let stages = if mongo { q.stages()? } else { vec![] };
+    let stages = if mongo { q.pipeline_stages(1)? } else { vec![] };
     let sql = if mongo { String::new() } else { q.sql(p)? };
     let limit = q.limit() as usize;
     let read = async {

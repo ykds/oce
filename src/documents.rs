@@ -477,6 +477,12 @@ impl Documents {
                             }
                         }
                     }
+                    if !branch
+                        && response.hovered()
+                        && let Some(s) = crate::tools::stamp(&f.text)
+                    {
+                        response.clone().on_hover_text(s);
+                    }
                     if !branch && clipped {
                         response.on_hover_text("单击复制完整值 · 双击编辑");
                     }

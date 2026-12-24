@@ -242,24 +242,20 @@ const wait=ms=>new Promise(r=>setTimeout(r,ms));
    const executable=require("node:path").resolve("target/debug/oce");
    const registered=f=>fs.existsSync(root+"/"+f) && !!JSON.parse(fs.readFileSync(root+"/"+f,"utf8")).mcpServers?.oce;
    const claude=".claude.json",agy=".gemini/config/mcp_config.json";
-   if(step>=6){
-     const dir=require("node:path").resolve(".tools/sandbox");
-     const settings=path=>JSON.parse(fs.readFileSync(root+"/"+path,"utf8"));
-     const c=settings(".claude/settings.json"),a=settings(".gemini/antigravity-cli/settings.json");
-     assert(c.permissions.deny.includes("Read(/"+dir+"/**)"));
-     assert.deepEqual(c.sandbox,{filesystem:{denyRead:[dir]}});
-     assert.equal(c.permissions.deny.length,1);
-     assert.deepEqual(a,{permissions:{deny:["read_file("+dir+")"]}});
-     const config=fs.readFileSync(file,"utf8");
-     if(process.env.MCP_INSTALL_CHECK==="workspace"){
-       assert(config.includes('default_permissions = "oce-protected"'));
-       assert(config.includes('[permissions.oce-protected.filesystem]'));
-       assert(config.includes('extends = ":workspace"'));
-       assert(config.includes('approval_policy = "on-request"'));
-       assert(!config.includes("sandbox_mode"));
-     }else assert(config.includes('default_permissions = "team"'));
-     assert(config.includes('"'+dir+'" = "deny"'));
+   const config=fs.readFileSync(file,"utf8");
+   assert(!config.includes("oce-protected") && !config.includes("filesystem"));
+   if(process.env.MCP_INSTALL_CHECK==="workspace"){
+     assert(config.includes('sandbox_mode = "workspace-write"'));
+     assert(config.includes('approval_policy = "on-request"'));
+     assert(!config.includes("default_permissions"));
+   }else{
+     assert(config.includes('default_permissions = "team"'));
+     assert(config.includes('extends = ":workspace"'));
    }
+   for(const path of [".claude/settings.json",".gemini/antigravity-cli/settings.json"])
+     assert(!fs.existsSync(root+"/"+path),path+" unexpectedly created");
+   for(const agent of ["codex","claude","agy"])
+     assert(!fs.existsSync(".tools/sandbox/guard-"+agent+".json"));
    if(step===6||step===9||step===11){
      const text=require("node:child_process").execFileSync("codex",["mcp","get","oce","--json"],{env:{...process.env,CODEX_HOME:home},encoding:"utf8"});
      const {transport}=JSON.parse(text);

@@ -92,6 +92,29 @@ impl App {
             },
         );
     }
+    pub(super) fn prepare_connection(&mut self, p: &mut Profile) -> bool {
+        if !p.needs_password || !p.password.is_empty() {
+            return true;
+        }
+        if !p.remember || p.encrypted.is_none() {
+            self.prompt(p.clone(), "请输入数据库密码");
+            return false;
+        }
+        if let Err(e) = p.unlock() {
+            // A failed Keychain read is not a database authentication failure.
+            self.sessions.errors.insert(
+                p.id.clone(),
+                (
+                    p.clone(),
+                    p.db.is_empty(),
+                    format!("读取密码失败，请重试或编辑连接。{e}"),
+                ),
+            );
+            return false;
+        }
+        true
+    }
+
     pub fn connect(&mut self, c: &Context, p: Profile) {
         let browse = p.db.is_empty();
         self.load_catalog(c, p, browse)
@@ -277,6 +300,12 @@ impl App {
         }
     }
     pub fn disconnect(&mut self, id: &str) {
+        self.activity.close_many(
+            self.tabs
+                .iter()
+                .chain(self.quick.tab())
+                .filter(|t| t.p.id == id),
+        );
         let current = self.tabs.get(self.idx).map(|t| t.id);
         if self.quick.tab().is_some_and(|t| t.p.id == id) {
             self.quick.reset();
@@ -385,6 +414,7 @@ impl App {
         if p.remember
             && p.needs_password
             && p.password.is_empty()
+            && p.encrypted.is_none()
             && self.list.iter().any(|old| old.id == p.id && old.remember)
         {
             anyhow::bail!("请重新输入密码，或取消勾选「在本机记住密码」后再保存");
@@ -478,18 +508,14 @@ impl App {
                                 continue;
                             }
                             if let Some((failed, browsing, _)) = self.sessions.errors.get(&p.id) {
-                                if !failed.remember && !failed.password.is_empty() {
-                                    self.prompt(p, "请输入密码");
-                                } else {
-                                    self.load_catalog(&c, failed.clone(), *browsing)
+                                let mut retry = failed.clone();
+                                let browsing = *browsing;
+                                if self.prepare_connection(&mut retry) {
+                                    self.load_catalog(&c, retry, browsing)
                                 }
                             } else if let Some(prior) = opened {
                                 self.activate(prior)
-                            } else if let Err(e) = p.unlock() {
-                                self.prompt(p, &e.to_string())
-                            } else if p.needs_password && p.password.is_empty() {
-                                self.prompt(p, "请输入密码");
-                            } else {
+                            } else if self.prepare_connection(&mut p) {
                                 self.connect(&c, p)
                             }
                         }
@@ -515,6 +541,20 @@ fn connection_groups(list: &[Profile]) -> Vec<(config::Engine, Vec<usize>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn connection_retries_reuse_supplied_password_without_saving_it() {
+        let mut app = App::new(&Context::default());
+        let mut p = Postgres.new_profile();
+        p.needs_password = true;
+        p.remember = false;
+        p.password = "fixture".into();
+        assert!(app.prepare_connection(&mut p));
+        assert!(app.draft.is_none() && !p.remember && p.password == "fixture");
+        p.password.clear();
+        assert!(!app.prepare_connection(&mut p));
+        assert!(app.password_only && app.draft.is_some());
+    }
+
     #[test]
     fn groups_preserve_profiles_and_start_closed() {
         let profiles =

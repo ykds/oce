@@ -133,6 +133,13 @@ mod tests {
             repeat,
             modifiers,
         };
+        let submit = |event: &Event| {
+            let mut input = InputState::default();
+            input.events.push(event.clone());
+            Hotkey::QuickRun
+                .binding(&Context::default())
+                .consume(&mut input)
+        };
         assert!(submit(&key(Modifiers::NONE, false)));
         assert!(!submit(&key(Modifiers::SHIFT, false)));
         assert!(!submit(&key(Modifiers::NONE, true)));
@@ -152,10 +159,6 @@ fn database_label(p: &Profile) -> &str {
     } else {
         &p.db
     }
-}
-
-fn submit(event: &Event) -> bool {
-    matches!(event,Event::Key{key:Key::Enter,pressed:true,repeat:false,modifiers,..} if modifiers.is_none())
 }
 
 const ROW: f32 = 68.;
@@ -211,7 +214,7 @@ pub struct Quick {
     count: usize,
     index: usize,
     selected: Option<Instant>,
-    query: Option<Tab>,
+    pub(super) query: Option<Tab>,
     favorites: favorites::picker::Picker,
     databases: Option<databases::Picker>,
     refocus: bool,
@@ -228,7 +231,7 @@ impl App {
         let Some(menu) = &mut self.menu else { return };
         while let Ok(action) = menu.rx.try_recv() {
             if matches!(action, Action::Quick) && menu.recorder.recording() {
-                menu.recorder.cancel();
+                menu.recorder.global_pressed();
                 continue;
             }
             if matches!(action, Action::Quick)
@@ -236,6 +239,7 @@ impl App {
                 && self.uninstall.is_none()
                 && menu.integration.is_none()
                 && menu.permissions.is_none()
+                && !menu.recorder.open
             {
                 #[cfg(target_os = "windows")]
                 if menu.hidden && targets(&self.list, &self.sessions).is_empty() {
@@ -335,6 +339,16 @@ impl App {
         } else {
             targets(&self.list, &self.sessions)
         };
+        let objects = q
+            .query
+            .as_ref()
+            .and_then(|t| {
+                self.sessions
+                    .open
+                    .get(&t.p.id)
+                    .filter(|s| s.profile.db == t.p.db)
+            })
+            .map_or(&[][..], |s| s.objects.as_slice());
         let focus = std::mem::take(&mut q.focus);
         if !q.editing && (focus || choices.len() != q.count || q.picker == Vec2::ZERO) {
             q.picker = measure(c, &choices);
@@ -363,7 +377,14 @@ impl App {
             if (c.screen_rect().size() - size).length() > 0.5 {
                 c.send_viewport_cmd(ViewportCommand::InnerSize(size));
             }
-            q.show(c, &choices, &self.brand, &self.rt, &self.favorites, focus);
+            q.show(
+                c,
+                (&choices, objects),
+                &self.brand,
+                &self.rt,
+                &self.favorites,
+                focus,
+            );
             if q.expand || !q.open {
                 if q.expand {
                     self.promote(c);
@@ -390,7 +411,15 @@ impl App {
             ViewportId::from_hash_of("quick-query"),
             builder,
             |ctx, _| {
-                q.show(ctx, &choices, &self.brand, &self.rt, &self.favorites, focus);
+                shortcut::map_cancel(ctx);
+                q.show(
+                    ctx,
+                    (&choices, objects),
+                    &self.brand,
+                    &self.rt,
+                    &self.favorites,
+                    focus,
+                );
             },
         );
         menu::glass(&q.glass, c.style().visuals.dark_mode);
@@ -477,7 +506,7 @@ impl Quick {
     fn show(
         &mut self,
         c: &Context,
-        choices: &[&Profile],
+        (choices, objects): (&[&Profile], &[(String, String)]),
         brand: &brand::Brand,
         rt: &tokio::runtime::Runtime,
         library: &favorites::Library,
@@ -486,6 +515,10 @@ impl Quick {
         self.glass.clear();
         let escape = self.databases.is_none()
             && !self.favorites.open
+            && self
+                .query
+                .as_ref()
+                .is_none_or(|t| t.form.is_none() && !t.complete.active())
             && self.query.as_ref().is_none_or(|t| !t.edit.blocking())
             && !self.composing
             && c.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
@@ -524,7 +557,7 @@ impl Quick {
                         drawer.min.y += DRAWER_TOP;
                         surface(drawer);
                     }
-                    self.editor(ui, rt, library, brand);
+                    self.editor(ui, rt, library, brand, objects);
                 } else {
                     if choices.is_empty() {
                         surface(screen);
@@ -553,6 +586,7 @@ impl Quick {
                 }
             }
             t.edit_dialog(c, rt);
+            t.parameters(c, rt);
         }
     }
 
@@ -763,6 +797,7 @@ impl Quick {
         rt: &tokio::runtime::Runtime,
         library: &favorites::Library,
         brand: &brand::Brand,
+        objects: &[(String, String)],
     ) {
         let t = self.query.as_mut().unwrap();
         t.poll_result();
@@ -774,10 +809,11 @@ impl Quick {
         } else {
             library.count_for(&t.p)
         };
-        let modal = self.favorites.open || self.databases.is_some();
+        let modal = t.form.is_some() || self.favorites.open || self.databases.is_some();
         let id = ui.id().with(("quick-sql", t.id));
         let mut run = false;
         if !modal && !t.edit.blocking() && c.memory(|m| m.has_focus(id)) {
+            let submit = Hotkey::QuickRun.binding(&c);
             c.input_mut(|i| {
                 let ime = self.composing
                     || i.events
@@ -789,9 +825,11 @@ impl Quick {
                         Event::Ime(ImeEvent::Disabled | ImeEvent::Commit(_)) => {
                             self.composing = false
                         }
-                        _ if submit(e) && !self.composing && !ime => run = true,
                         _ => {}
                     }
+                }
+                if !ime && !self.composing {
+                    run = submit.consume(i);
                 }
             });
         }
@@ -838,7 +876,10 @@ impl Quick {
                 ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(&mut editor, |ui| {
-                        let output = TextEdit::multiline(&mut t.sql)
+                        if t.p.engine != MongoDB {
+                            t.complete.keys(ui);
+                        }
+                        let mut output = TextEdit::multiline(&mut t.sql)
                             .interactive(!modal)
                             .id(id)
                             .code_editor()
@@ -848,12 +889,16 @@ impl Quick {
                             .desired_rows(1)
                             .min_size(ui.available_size())
                             .hint_text(if t.p.engine == MongoDB {
-                                "JSON 筛选条件或聚合管道"
+                                "JSON 筛选条件或聚合管道".to_owned()
                             } else {
-                                "输入 SQL，回车执行"
+                                format!("输入 SQL，按 {} 执行", Hotkey::QuickRun.label(&c))
                             })
                             .layouter(&mut editor::highlight)
                             .show(ui);
+                        if t.p.engine != MongoDB {
+                            t.complete
+                                .show(ui, &mut output, &mut t.sql, objects, &t.grid.cols);
+                        }
                         if !modal && (first || refocus) {
                             output.response.request_focus();
                         }

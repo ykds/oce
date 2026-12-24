@@ -133,10 +133,10 @@ impl App {
                             format!("{} 份连接配置", self.list.len())
                         };
                         ui.label(format!(
-                            "{configs}、收藏查询、保存的密码、外观和图标设置。"
+                            "{configs}、收藏查询、查询历史、保存的密码、主密钥（含系统凭据）、外观和图标设置。"
                         ));
                         if !dialog.keep_registration {
-                            ui.label("同时移除此副本的 MCP 注册及 OCE 添加的目录保护规则。");
+                            ui.label("同时移除此副本的 MCP 注册及旧版 OCE 添加的目录保护规则。");
                         }
                         if !self.tabs.is_empty() {
                             ui.label(

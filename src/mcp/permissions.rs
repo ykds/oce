@@ -37,7 +37,7 @@ impl Permissions {
             "oce_connections" => self.connections,
             "oce_tables" => self.tables,
             "oce_describe" => self.describe,
-            "oce_query" => self.query,
+            "oce_query" | "oce_favorites" | "oce_run_favorite" => self.query,
             "oce_batch" => self.query && self.batch,
             "oce_insert" => self.insert,
             "oce_update" => self.update,

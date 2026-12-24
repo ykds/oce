@@ -1,3 +1,4 @@
+pub mod activity;
 pub(crate) mod picker;
 use super::*;
 use anyhow::{Result, ensure};
@@ -6,6 +7,10 @@ use std::{fs, path::Path};
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 struct Query {
+    #[serde(default)]
+    group: String,
+    #[serde(default)]
+    ai: bool,
     id: u64,
     name: String,
     connection: String,
@@ -20,6 +25,8 @@ struct Query {
 impl Query {
     fn capture(t: &Tab) -> Self {
         Self {
+            group: String::new(),
+            ai: false,
             id: t.favorite.unwrap_or_default(),
             name: t.title.clone(),
             connection: t.p.id.clone(),
@@ -119,6 +126,18 @@ impl Library {
                     && v.name == q.name),
                 "此数据库中已有同名收藏，请换个名称"
             );
+            if template::structured(&q.sql) {
+                let spec = template::spec(&q.sql)?;
+                q.group = q.group.trim().to_owned();
+
+                ensure!(
+                    q.engine != MongoDB || spec["table"] == q.collection,
+                    "table 必须与集合名一致"
+                );
+            } else {
+                q.group.clear();
+                q.ai = false;
+            }
             if q.id == 0 {
                 q.id = next
                     .iter()
@@ -151,6 +170,17 @@ impl Library {
     pub fn visible(&self) -> bool {
         self.dialog.is_some()
     }
+    fn capture(&self, t: &Tab) -> Query {
+        let mut q = Query::capture(t);
+        if template::structured(&q.sql)
+            && let Some(prev) = self.items.iter().find(|v| v.id == q.id)
+        {
+            q.group = prev.group.clone();
+            // Editing the template requires fresh consent before exposing it to MCP.
+            q.ai = prev.ai && q.sql == prev.sql;
+        }
+        q
+    }
     pub fn tab_star(&mut self, ui: &mut Ui, t: &Tab, rect: Rect, pill: Rect) {
         let r = ui
             .interact(rect, ui.id().with(("favorite", t.id)), Sense::click())
@@ -168,22 +198,19 @@ impl Library {
             }
         }
 
-        if r.on_hover_text(if saved {
-            if cfg!(target_os = "windows") {
-                "更新收藏  Ctrl+S"
+        if r.on_hover_text(format!(
+            "{}  {}",
+            if saved {
+                "更新收藏"
             } else {
-                "更新收藏  ⌘S"
-            }
-        } else {
-            if cfg!(target_os = "windows") {
-                "收藏查询  Ctrl+S"
-            } else {
-                "收藏查询  ⌘S"
-            }
-        })
+                "收藏查询"
+            },
+            Hotkey::Save.label(ui.ctx())
+        ))
         .clicked()
         {
-            self.show(Dialog::Save(Query::capture(t), Some(t.id)));
+            let q = self.capture(t);
+            self.show(Dialog::Save(q, Some(t.id)));
         }
     }
 }
@@ -346,13 +373,10 @@ impl App {
                 self.restore_favorite(p, q);
                 return;
             }
-        } else if let Err(e) = p.unlock() {
-            self.favorites.pending = Some(q);
-            self.prompt(p, &e.to_string());
-            return;
-        } else if p.needs_password && p.password.is_empty() {
-            self.favorites.pending = Some(q);
-            self.prompt(p, "请输入密码");
+        } else if !self.prepare_connection(&mut p) {
+            if self.draft.is_some() {
+                self.favorites.pending = Some(q);
+            }
             return;
         }
         p.db = q.database.clone();
@@ -371,7 +395,7 @@ impl App {
                 .unwrap_or_default()
         };
         let mut tab = Tab::new(p, q.name, q.sql, table, q.source, self.serial);
-        tab.favorite = Some(q.id);
+        tab.favorite = (q.id != 0).then_some(q.id);
         self.idx = self.tabs.len();
         self.tabs.push(tab);
     }
@@ -407,15 +431,17 @@ impl App {
             || self.uninstall.is_some()
             || self.exit != exit::Exit::Idle
             || self.favorites.visible()
-            || self
-                .menu
-                .as_ref()
-                .is_some_and(|m| m.permissions.is_some() || m.integration.is_some())
+            || self.menu.as_ref().is_some_and(|m| {
+                m.permissions.is_some() || m.integration.is_some() || m.recorder.open
+            })
             || self.tabs.get(self.idx).is_some_and(|t| t.edit.blocking())
         {
             return;
         }
-        if c.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::P)) {
+        if self.history_keys(c) {
+            return;
+        }
+        if Hotkey::Find.consume(c) {
             self.favorites.show(Dialog::Search);
             return;
         }
@@ -426,15 +452,17 @@ impl App {
         }) else {
             return;
         };
-        let copy = c.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S));
-        if copy || c.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
-            let mut q = Query::capture(t);
+        let copy = Hotkey::SaveAs.consume(c);
+        if copy || Hotkey::Save.consume(c) {
+            let mut q = self.favorites.capture(t);
             let id = t.id;
             if copy {
                 q.id = 0;
+                q.ai = false;
+                q.group.clear();
                 q.name.push_str(" 副本");
             }
-            if q.id == 0 {
+            if q.id == 0 || template::structured(&q.sql) {
                 self.favorites.show(Dialog::Save(q, Some(id)));
             } else if let Err(e) = self.persist_favorite(q.clone(), Some(id), false) {
                 self.favorites.show(Dialog::Save(q, Some(id)));
@@ -451,11 +479,7 @@ impl App {
         let Some(active) = &self.active else {
             if !lib.items.is_empty()
                 && ui
-                    .button(if cfg!(target_os = "windows") {
-                        "搜索收藏查询    Ctrl+P"
-                    } else {
-                        "搜索收藏查询    ⌘ P"
-                    })
+                    .button(format!("搜索收藏查询    {}", Hotkey::Find.label(ui.ctx())))
                     .clicked()
             {
                 lib.show(Dialog::Search);
@@ -467,46 +491,51 @@ impl App {
             .iter()
             .filter(|q| q.connection == active.id)
             .count();
-        if lib.items.is_empty() {
-            return;
-        }
         let muted = brand::muted(ui);
-        ui.horizontal(|ui| {
-            let (rect, r) =
-                ui.allocate_exact_size(vec2(ui.available_width() - 54., 25.), Sense::click());
-            let m = rect.left_center() + vec2(10., 0.);
-            let v = if lib.collapsed {
-                vec2(3., 0.)
-            } else {
-                vec2(0., 3.)
-            };
-            let w = v.rot90();
-            ui.painter().line(
-                vec![m - v * 0.5 + w, m + v * 0.5, m - v * 0.5 - w],
-                Stroke::new(1.4_f32, muted),
-            );
-            workspace::caption(
-                ui,
-                rect.translate(vec2(22., 0.)),
-                &format!("收藏查询    {count}"),
-                muted,
-                13.,
-            );
-            if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                lib.collapsed = !lib.collapsed;
-            }
-            if ui
-                .small_button(if cfg!(target_os = "windows") {
-                    "Ctrl+P"
+        // Allocate buttons first so their measured widths cannot grow the panel each frame.
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), 25.),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                if ui
+                    .small_button(Hotkey::Find.label(ui.ctx()))
+                    .on_hover_text("搜索全部连接的收藏")
+                    .clicked()
+                {
+                    lib.show(Dialog::Search);
+                }
+                if ui
+                    .small_button("模板")
+                    .on_hover_text("参数模板与联合查询")
+                    .clicked()
+                {
+                    self.activity.open = Some(activity::Section::Templates);
+                }
+                let (rect, r) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 25.), Sense::click());
+                let m = rect.left_center() + vec2(10., 0.);
+                let v = if lib.collapsed {
+                    vec2(3., 0.)
                 } else {
-                    "⌘ P"
-                })
-                .on_hover_text("搜索全部连接的收藏")
-                .clicked()
-            {
-                lib.show(Dialog::Search);
-            }
-        });
+                    vec2(0., 3.)
+                };
+                let w = v.rot90();
+                ui.painter().line(
+                    vec![m - v * 0.5 + w, m + v * 0.5, m - v * 0.5 - w],
+                    Stroke::new(1.4_f32, muted),
+                );
+                workspace::caption(
+                    ui,
+                    Rect::from_min_max(rect.min + vec2(22., 0.), rect.max),
+                    &format!("收藏查询    {count}"),
+                    muted,
+                    13.,
+                );
+                if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    lib.collapsed = !lib.collapsed;
+                }
+            },
+        );
         let mut open = None;
         let mut action = None;
         if !lib.collapsed && count > 0 {
@@ -541,7 +570,11 @@ impl App {
                             ),
                         );
                         let db = ui.painter().layout(
-                            q.database.clone(),
+                            if q.ai {
+                                format!("MCP · {}", q.database)
+                            } else {
+                                q.database.clone()
+                            },
                             FontId::proportional(11.5),
                             muted,
                             f32::INFINITY,
@@ -656,13 +689,12 @@ impl App {
                         .collect();
                     if hits.is_empty() {
                         ui.weak(if lib.items.is_empty() {
-                            if cfg!(target_os = "windows") {
-                                "还没有收藏。在查询标签中按 Ctrl+S 保存。"
-                            } else {
-                                "还没有收藏。在查询标签中按 ⌘S 保存。"
-                            }
+                            format!(
+                                "还没有收藏。在查询标签中按 {} 保存。",
+                                Hotkey::Save.label(c)
+                            )
                         } else {
-                            "没有匹配的收藏"
+                            "没有匹配的收藏".to_owned()
                         });
                     } else {
                         lib.selected = lib.selected.saturating_add_signed(key).min(hits.len() - 1);
@@ -733,7 +765,10 @@ impl App {
                             }
                         });
                         ui.separator();
-                        ui.weak("↑ ↓ 选择      回车打开      Esc 取消");
+                        ui.weak(format!(
+                            "↑ ↓ 选择      回车打开      {} 取消",
+                            Hotkey::Cancel.label(c)
+                        ));
                     }
                 } else {
                     let (q, delete, title, label) = match &mut dialog {
@@ -757,6 +792,14 @@ impl App {
                     if delete {
                         ui.label(format!("将删除「{}」。已打开的查询标签会保留。", q.name));
                     } else {
+                        if template::structured(&q.sql) {
+                            ui.add(
+                                TextEdit::singleline(&mut q.group)
+                                    .hint_text("联合查询组名（选填）")
+                                    .char_limit(50),
+                            );
+                            ui.checkbox(&mut q.ai, "允许 MCP 在共享本库时列出并执行此模板");
+                        }
                         let mut name = TextEdit::singleline(&mut q.name)
                             .desired_width(f32::INFINITY)
                             .margin(8)
@@ -826,6 +869,36 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unavailable_saved_password_does_not_trigger_another_prompt() {
+        let c = Context::default();
+        let mut app = App::new(&c);
+        let mut p = Postgres.new_profile();
+        p.needs_password = true;
+        p.encrypted = Some(
+            serde_json::from_value(serde_json::json!({
+                "nonce": vec![0u8; 12], "ciphertext": []
+            }))
+            .unwrap(),
+        );
+        app.list = vec![p.clone()];
+        let query = Query::capture(&Tab::new(
+            p.clone(),
+            "test".into(),
+            String::new(),
+            String::new(),
+            None,
+            1,
+        ));
+        app.open_favorite(&c, query.clone());
+        assert!(app.draft.is_none() && app.favorites.pending.is_none());
+        assert_eq!(app.sessions.status(&p.id), sessions::Status::Failed);
+        app.list[0].encrypted = None;
+        app.list[0].remember = false;
+        app.open_favorite(&c, query);
+        assert!(app.password_only && app.draft.is_some() && app.favorites.pending.is_some());
+    }
 
     #[test]
     fn save_copy_rename_delete_and_reject_stale_writes() -> Result<()> {
@@ -908,4 +981,91 @@ mod tests {
             assert_eq!(app.tabs[app.idx].sql, "unsaved");
         }
     }
+}
+
+pub(crate) fn shared(
+    p: &Profile,
+    name: &str,
+    args: &serde_json::Map<String, serde_json::Value>,
+) -> Result<serde_json::Value> {
+    let items = read(&config::file().with_file_name("favorites.json"))
+        .map_err(|_| anyhow::anyhow!("收藏读取失败"))?;
+    shared_items(&items, p, name, args)
+}
+fn shared_items(
+    items: &[Query],
+    p: &Profile,
+    name: &str,
+    args: &serde_json::Map<String, serde_json::Value>,
+) -> Result<serde_json::Value> {
+    use serde_json::json;
+    let mut permitted = items.iter().filter(|q| {
+        q.ai && q.engine == p.engine
+            && q.connection == p.id
+            && q.database == p.db
+            && template::structured(&q.sql)
+    });
+    if name == "oce_favorites" {
+        ensure!(args.is_empty(), "无效参数");
+        let mut list = vec![];
+        for q in permitted {
+            list.push(json!({"id":q.id,"name":q.name,"parameters":template::names(&q.sql)?}));
+        }
+        return Ok(json!({"favorites":list}));
+    }
+    ensure!(
+        name == "oce_run_favorite" && args.len() == 2 && args.contains_key("params"),
+        "无效参数"
+    );
+    let q = permitted
+        .find(|q| Some(q.id) == args.get("id").and_then(|v| v.as_u64()))
+        .ok_or_else(|| anyhow::anyhow!("当前库未共享该模板"))?;
+    template::bind(&q.sql, &args["params"])
+}
+
+#[test]
+fn ai_templates_require_opt_in_query_permission_and_exact_target() {
+    use serde_json::json;
+    let mut p = Postgres.new_profile();
+    p.db = "inventory".into();
+    let t = Tab::new(
+        p.clone(),
+        "设备".into(),
+        r#"@query {"table":"devices","filter":{"id":"{{id}}"}}"#.into(),
+        String::new(),
+        None,
+        1,
+    );
+    let mut q = Query::capture(&t);
+    q.id = 12;
+    let args = json!({"id":12,"params":{"id":"001"}});
+    let run = |q: &Query, p: &Profile| {
+        shared_items(
+            std::slice::from_ref(q),
+            p,
+            "oce_run_favorite",
+            args.as_object().unwrap(),
+        )
+    };
+    assert!(run(&q, &p).is_err());
+    q.ai = true;
+    assert_eq!(run(&q, &p).unwrap()["filter"]["id"], "001");
+    let list = shared_items(&[q.clone()], &p, "oce_favorites", &Default::default()).unwrap();
+    assert_eq!(
+        list,
+        json!({"favorites":[{"name":"设备","id":12,"parameters":["id"]}]})
+    );
+    let mut wrong = p.clone();
+    wrong.db = "other".into();
+    assert!(run(&q, &wrong).is_err());
+    wrong = p.clone();
+    wrong.id.push('2');
+    assert!(run(&q, &wrong).is_err());
+    q.sql = "SELECT 1".into();
+    assert!(run(&q, &p).is_err());
+    let off = mcp::Permissions {
+        query: false,
+        ..Default::default()
+    };
+    assert!(!off.allows("oce_favorites") && !off.allows("oce_run_favorite"));
 }

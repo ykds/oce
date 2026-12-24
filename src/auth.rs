@@ -64,11 +64,10 @@ impl std::fmt::Display for Failure {
 
 fn mode_picker(ui: &mut Ui, remember: &mut bool) {
     ui.checkbox(remember, "在本机记住密码")
-        .on_hover_text(if cfg!(target_os = "windows") {
-            "仅在本机加密保存。取消勾选并保存可移除密码"
-        } else {
-            "仅在本机加密保存，不使用钥匙串。取消勾选并保存可移除密码"
-        });
+        .on_hover_text(format!(
+            "本机加密保存。新主密钥存入 {}。已有本地密钥可在 MCP 客户端管理中迁移。",
+            crate::local_password::VAULT_NAME
+        ));
 }
 pub fn picker(ui: &mut Ui, remember: &mut bool) {
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -85,11 +84,17 @@ impl App {
         self.notice = message.into();
         self.draft = Some(p)
     }
-    pub fn verify_save(&mut self, c: &Context, p: &Profile) {
+    pub fn verify_save(&mut self, c: &Context, p: &mut Profile) {
         if self.saving {
             return;
         }
         if let Err(e) = p.validate() {
+            self.notice = e.to_string();
+            return;
+        }
+        if !self.password_only
+            && let Err(e) = p.resolve_password(&self.list)
+        {
             self.notice = e.to_string();
             return;
         }

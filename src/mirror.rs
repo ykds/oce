@@ -185,16 +185,24 @@ impl Bridge {
                 } else {
                     "invalid".to_owned()
                 }));
-            } else if matches!(cmd.as_str(), "save-query" | "save-as" | "find-query") {
+            } else if matches!(
+                cmd.as_str(),
+                "save-query" | "save-as" | "find-query" | "history"
+            ) {
                 let modifiers = Modifiers {
                     command: true,
+                    ctrl: cfg!(target_os = "windows"),
                     mac_cmd: cfg!(target_os = "macos"),
                     shift: cmd == "save-as",
                     ..Default::default()
                 };
                 for pressed in [true, false] {
                     input.events.push(Event::Key {
-                        key: if cmd == "find-query" { Key::P } else { Key::S },
+                        key: match cmd.as_str() {
+                            "history" => Key::Y,
+                            "find-query" => Key::P,
+                            _ => Key::S,
+                        },
                         physical_key: None,
                         pressed,
                         repeat: false,
