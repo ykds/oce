@@ -108,7 +108,9 @@ pub fn preview(p: &Profile, schema: &str, table: &str) -> String {
         ),
     }
 }
+pub mod settings;
 pub enum Request {
+    Settings(settings::Section),
     Catalog,
     Query,
     Page(usize),
@@ -150,6 +152,9 @@ pub async fn execute(
         !p.db.is_empty() || (meta && sql == databases(&p)),
         "请先选择数据库"
     );
+    if let Request::Settings(section) = request {
+        return settings::read(&p, &sql, &collection, section).await;
+    }
     match p.engine {
         #[cfg(feature = "mirror")]
         Postgres | MongoDB

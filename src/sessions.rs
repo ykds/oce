@@ -471,7 +471,8 @@ impl App {
         Ok(())
     }
 
-    pub fn connections(&mut self, ui: &mut Ui) {
+    pub fn connections(&mut self, ui: &mut Ui) -> bool {
+        let mut selected_online = false;
         let c = ui.ctx().clone();
         ScrollArea::vertical()
             .id_salt("connections-list")
@@ -554,7 +555,7 @@ impl App {
                                     self.load_catalog(&c, retry, browsing)
                                 }
                             } else if let Some(prior) = opened {
-                                self.catalog_open = true;
+                                selected_online = true;
                                 self.activate(prior)
                             } else if self.prepare_connection(&mut p) {
                                 self.connect(&c, p)
@@ -563,6 +564,7 @@ impl App {
                     }
                 }
             });
+        selected_online
     }
 }
 

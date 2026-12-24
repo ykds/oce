@@ -492,7 +492,9 @@ pub fn tabs(
                 let (rect, _) = ui.allocate_exact_size(vec2(width, 38.), Sense::hover());
                 let pill = rect.shrink2(vec2(0., 4.));
                 let (body, x) = pill.split_left_right_at_x(pill.right() - 30.);
-                let (body, star) = body.split_left_right_at_x(body.right() - 22.);
+                let (body, star) = body.split_left_right_at_x(
+                    body.right() - if t.settings.is_some() { 0. } else { 22. },
+                );
                 let tab = ui
                     .interact(body, ui.id().with(("tab", t.id)), Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand);
@@ -516,7 +518,10 @@ pub fn tabs(
                     Stroke::new(1_f32, brand::muted(ui).gamma_multiply(k * 0.17)),
                     StrokeKind::Inside,
                 );
-                favorites.tab_star(ui, t, star, pill);
+
+                if t.settings.is_none() {
+                    favorites.tab_star(ui, t, star, pill);
+                }
                 let color = if selected {
                     ui.visuals().text_color()
                 } else {
@@ -724,9 +729,10 @@ pub fn result(ui: &mut Ui, t: &mut Tab) {
         t.edit.redraw = None;
     }
 }
-fn render_result(ui: &mut Ui, t: &mut Tab) {
+pub(super) fn render_result(ui: &mut Ui, t: &mut Tab) {
+    let settings = t.settings.as_ref();
     let reset_scroll = std::mem::take(&mut t.reset_scroll);
-    if t.p.engine == MongoDB {
+    if settings.is_none() && t.p.engine == MongoDB {
         t.documents
             .show(ui, &t.grid, t.id, reset_scroll, &mut t.edit);
         return;
@@ -735,7 +741,16 @@ fn render_result(ui: &mut Ui, t: &mut Tab) {
     let mut widths = if t.resized {
         t.widths.clone()
     } else {
-        fit_columns(&t.widths, ui.available_width())
+        let available = ui.available_width();
+        if settings.is_some()
+            && let [key, value] = t.widths.as_slice()
+        {
+            // Leave spare space for long definitions instead of separating names from values.
+            let key = key.max(126.);
+            vec![key, value.max(available - ROW_NUMBER - key)]
+        } else {
+            fit_columns(&t.widths, available)
+        }
     };
     let mut adjustment = None;
     let mut reset = false;
@@ -788,7 +803,7 @@ fn render_result(ui: &mut Ui, t: &mut Tab) {
             let text_rect = cell.shrink2(vec2(12., 0.));
             let numeric = t.numeric[j] && widths.len() > 1;
             if let Some(i) = index {
-                if t.edit.input(ui, grid, cell, i, j, "") {
+                if settings.is_none() && t.edit.input(ui, grid, cell, i, j, "") {
                     continue;
                 }
                 let Some(v) = t.edit.row(grid, i).get(j) else {
@@ -798,7 +813,23 @@ fn render_result(ui: &mut Ui, t: &mut Tab) {
                 let response = ui
                     .interact(cell, ui.id().with((t.id, i, j)), Sense::click())
                     .on_hover_ui(|ui| {
-                        ui.label("单击复制 · 双击编辑");
+                        if settings.is_some() {
+                            ui.set_max_width(480.);
+                            ui.label("单击复制");
+                            if j == 0 {
+                                let note = settings::note(&grid.rows[i]);
+                                if !note.is_empty() {
+                                    ui.label(note);
+                                }
+                            }
+                            if value.contains(['\n', '\r'])
+                                || value.chars().count() as f32 * 14. > text_rect.width()
+                            {
+                                ui.label(value.chars().take(2048).collect::<String>());
+                            }
+                        } else {
+                            ui.label("单击复制 · 双击编辑");
+                        }
                         if let Some(s) = crate::tools::stamp(value) {
                             ui.label(s);
                         }
@@ -823,6 +854,19 @@ fn render_result(ui: &mut Ui, t: &mut Tab) {
                         ui.ctx().copy_text(value.into());
                         ui.close_menu();
                     }
+                    if settings.is_some() {
+                        if ui.button("复制行").clicked() {
+                            ui.ctx().copy_text(
+                                grid.rows[i]
+                                    .iter()
+                                    .map(|v| v.as_deref().unwrap_or_default())
+                                    .collect::<Vec<_>>()
+                                    .join("\t"),
+                            );
+                            ui.close_menu();
+                        }
+                        return;
+                    }
                     if t.edit.rows.contains_key(&i) && ui.button("撤销本行修改").clicked() {
                         undo = true;
                         ui.close_menu();
@@ -845,7 +889,7 @@ fn render_result(ui: &mut Ui, t: &mut Tab) {
                     t.edit.set_null(grid, i, j);
                     continue;
                 }
-                if response.double_clicked() {
+                if settings.is_none() && response.double_clicked() {
                     t.edit.begin(grid, t.p.engine, i, j, "");
                     ui.ctx().request_repaint();
                     continue;
@@ -876,13 +920,18 @@ fn render_result(ui: &mut Ui, t: &mut Tab) {
                 if value.len() > text.len() {
                     text.push('…')
                 }
+                let color = if settings.is_some_and(|s| s.highlight(j)) {
+                    blue
+                } else {
+                    ui.visuals().text_color()
+                };
                 if numeric {
                     ui.painter().with_clip_rect(text_rect).text(
                         text_rect.right_center(),
                         Align2::RIGHT_CENTER,
                         &text,
                         FontId::monospace(13.),
-                        ui.visuals().text_color(),
+                        color,
                     );
                 } else if matches!(text.as_str(), "true" | "false") {
                     let tone = if text == "true" {
@@ -908,7 +957,7 @@ fn render_result(ui: &mut Ui, t: &mut Tab) {
                         blue,
                     );
                 } else {
-                    caption(ui, text_rect, &text, ui.visuals().text_color(), 14.);
+                    caption(ui, text_rect, &text, color, 14.);
                 }
             } else {
                 let title = &grid.cols[j];
@@ -969,9 +1018,10 @@ fn render_result(ui: &mut Ui, t: &mut Tab) {
             if reset_scroll {
                 scroll = scroll.vertical_scroll_offset(0.);
             }
-            scroll.show_rows(ui, ROW_HEIGHT, grid.rows.len(), |ui, range| {
+            let count = settings.map_or(grid.rows.len(), |s| s.visible.len());
+            scroll.show_rows(ui, ROW_HEIGHT, count, |ui, range| {
                 for i in range {
-                    row(ui, Some(i))
+                    row(ui, Some(settings.map_or(i, |s| s.visible[i])))
                 }
             });
         });

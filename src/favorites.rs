@@ -454,6 +454,9 @@ impl App {
         }) else {
             return;
         };
+        if t.settings.is_some() {
+            return;
+        }
         let copy = Hotkey::SaveAs.consume(c);
         if copy || Hotkey::Save.consume(c) {
             let mut q = self.favorites.capture(t);
