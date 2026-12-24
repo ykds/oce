@@ -611,6 +611,7 @@ impl App {
             self.idx = self.tabs.len();
             self.tabs.push(t);
         }
+        self.catalog_open = false;
         self.follow_tab(c);
         Ok(())
     }

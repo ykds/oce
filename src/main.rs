@@ -6,6 +6,7 @@ mod tools;
 
 use auth::Failure;
 mod brand;
+mod catalog;
 mod config;
 mod db;
 mod documents;
@@ -295,6 +296,7 @@ struct App {
     closing: Option<String>,
     exit: exit::Exit,
     uninstall: Option<uninstall::Confirmation>,
+    catalog_open: bool,
     filter: String,
 
     test: Option<Job>,
@@ -506,10 +508,11 @@ impl App {
             list: items.unwrap_or_default(),
             warning,
             active: None,
-            sessions: Default::default(),
+            sessions: sessions::Sessions::load(),
             closing: None,
             exit: Default::default(),
             uninstall: None,
+            catalog_open: false,
             filter: String::new(),
 
             test: None,
@@ -538,6 +541,7 @@ impl App {
         self.draft = Some(p)
     }
     fn open(&mut self, p: Profile, item: Option<(String, String)>) {
+        self.catalog_open = false;
         self.serial += 1;
         let (title, sql, table) = if let Some((s, t)) = &item {
             (
@@ -788,10 +792,10 @@ impl App {
                     .fill(brand::canvas(c.style().visuals.dark_mode)),
             )
             .show(c, |ui| self.side(ui));
+        self.catalog_drawer(c);
     }
 
     fn side(&mut self, ui: &mut Ui) {
-        let c = ui.ctx().clone();
         TopBottomPanel::bottom("sidebar-actions")
             .show_separator_line(false)
             .frame(Frame::NONE)
@@ -834,230 +838,6 @@ impl App {
         self.favorite_sidebar(ui);
         if !self.warning.is_empty() {
             ui.colored_label(ui.visuals().error_fg_color, &self.warning);
-        }
-        if let Some(p) = self.active.clone() {
-            let Some(session) = self.sessions.open.get(&p.id) else {
-                return;
-            };
-            let browsing = session.browsing;
-            let pending = self.sessions.refreshing(&p.id);
-            let same_db = session.profile.db == p.db;
-            let (switch, reload) = workspace::tools(ui, &p.db, browsing, pending);
-            if reload && pending {
-                self.sessions.cancel_catalog(&p.id);
-            } else if !pending {
-                if (switch && !browsing) || (reload && browsing) {
-                    self.browse_databases(&c, &p);
-                } else if reload || switch {
-                    self.connect(&c, p.clone())
-                }
-            }
-            // A tab can switch targets before its directory arrives. Never use another database's rows.
-            if !same_db {
-                if pending {
-                    ui.weak("正在加载目录…");
-                } else {
-                    ui.weak("点击刷新加载当前数据库");
-                }
-                return;
-            }
-            workspace::search(ui, &mut self.filter, browsing);
-            let needle = self.filter.to_lowercase();
-            let grouped = p.engine == Postgres && !browsing;
-            let session = self.sessions.open.get_mut(&p.id).unwrap();
-            if grouped {
-                session.tree.controls(ui);
-                session.tree.update(&session.objects, &needle);
-            }
-            let filtered = (!grouped && !needle.is_empty()).then(|| {
-                session
-                    .objects
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, (s, t))| {
-                        format!("{s}.{t}")
-                            .to_lowercase()
-                            .contains(&needle)
-                            .then_some(i)
-                    })
-                    .collect::<Vec<_>>()
-            });
-            let count = if grouped {
-                session.tree.rows.len()
-            } else {
-                filtered.as_ref().map_or(session.objects.len(), Vec::len)
-            };
-            if count == 0 {
-                ui.add_space(12.);
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new(if !needle.is_empty() {
-                            "没有匹配项"
-                        } else if browsing {
-                            "没有可见的数据库"
-                        } else if p.engine == MongoDB {
-                            "当前库没有可见的集合"
-                        } else {
-                            "当前库没有可见的表"
-                        })
-                        .size(13.)
-                        .color(brand::muted(ui)),
-                    );
-                    if !needle.is_empty() {
-                        if ui.link("清空搜索").clicked() {
-                            self.filter.clear()
-                        }
-                    } else if !browsing && ui.link("切换数据库").clicked() {
-                        self.browse_databases(&c, &p);
-                    }
-                });
-                return;
-            }
-            ScrollArea::vertical()
-                .id_salt((&p.id, &p.db, browsing, &needle))
-                .show_rows(ui, 24., count, |ui, range| {
-                    for i in range {
-                        let index = if grouped {
-                            let session = self.sessions.open.get_mut(&p.id).unwrap();
-                            match session.tree.rows[i] {
-                                schema::Row::Header { first, count, open } => {
-                                    session.tree.header(
-                                        ui,
-                                        &session.objects[first].0,
-                                        count,
-                                        open,
-                                        !needle.is_empty(),
-                                    );
-                                    continue;
-                                }
-                                schema::Row::Table(index) => index,
-                            }
-                        } else {
-                            filtered.as_ref().map_or(i, |ids| ids[i])
-                        };
-                        let item = self.sessions.open[&p.id].objects[index].clone();
-                        let (s, t) = &item;
-                        let label = if grouped || s.is_empty() {
-                            t.clone()
-                        } else {
-                            format!("{s}.{t}")
-                        };
-                        let (mut rect, response) =
-                            ui.allocate_exact_size(vec2(ui.available_width(), 24.), Sense::click());
-                        if grouped {
-                            ui.painter().vline(
-                                rect.left() + 12.,
-                                rect.top() - 4.0..=rect.bottom() + 4.,
-                                Stroke::new(1_f32, brand::muted(ui).gamma_multiply(0.19)),
-                            );
-                            rect.min.x += 22.;
-                        }
-                        let active_table = !browsing
-                            && self.tabs.get(self.idx).is_some_and(|tab| {
-                                tab.p.id == p.id
-                                    && tab.p.db == p.db
-                                    && tab.source.as_ref() == Some(&item)
-                                    && (p.engine != MongoDB || tab.table == *t)
-                            });
-                        let current = browsing && t == &p.db;
-                        let opened = browsing
-                            && self
-                                .tabs
-                                .iter()
-                                .any(|tab| tab.p.id == p.id && tab.p.db == *t);
-                        if current || opened {
-                            if current {
-                                ui.painter().rect_filled(
-                                    rect,
-                                    5.,
-                                    brand::accent(ui).gamma_multiply(0.12),
-                                );
-                            }
-                            ui.painter().text(
-                                rect.right_center() - vec2(6., 0.),
-                                Align2::RIGHT_CENTER,
-                                if current { "当前" } else { "已打开" },
-                                FontId::proportional(12.),
-                                if current {
-                                    brand::accent(ui)
-                                } else {
-                                    brand::muted(ui)
-                                },
-                            );
-                        } else if active_table {
-                            ui.painter().rect_filled(
-                                rect,
-                                6.,
-                                brand::accent(ui).gamma_multiply(0.12),
-                            );
-                        } else if response.hovered() {
-                            ui.painter().rect_filled(
-                                rect,
-                                5.,
-                                brand::accent(ui).gamma_multiply(0.09),
-                            );
-                        }
-                        if browsing {
-                            workspace::database_icon(ui, rect.left_center() + vec2(12., 0.))
-                        } else {
-                            brand::table_icon(ui, rect.left_center() + vec2(12., 0.));
-                        }
-                        let mut text_rect = rect;
-                        if current || opened {
-                            text_rect.max.x -= 48.;
-                        }
-                        ui.painter().with_clip_rect(text_rect).text(
-                            rect.left_center() + vec2(28., 0.),
-                            Align2::LEFT_CENTER,
-                            &label,
-                            FontId::proportional(13.),
-                            if active_table {
-                                brand::accent(ui)
-                            } else {
-                                ui.visuals().text_color()
-                            },
-                        );
-                        let response = if grouped {
-                            response.on_hover_text(format!("{s}.{t}"))
-                        } else {
-                            response
-                        };
-                        let response = response
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(if browsing {
-                                "双击切换数据库"
-                            } else if p.engine == MongoDB {
-                                "双击打开"
-                            } else {
-                                "双击打开 · 右键查看结构"
-                            });
-                        if !browsing && p.engine != MongoDB {
-                            response.context_menu(|ui| {
-                                if ui.button("查看字段").clicked() {
-                                    self.open(p.clone(), None);
-                                    let tab = &mut self.tabs[self.idx];
-                                    tab.title = format!("{t} · 结构");
-                                    tab.source = Some(item.clone());
-                                    tab.sql = db::describe(&p, s, t);
-                                    tab.run(&self.rt, &c);
-                                    tab.record = None;
-                                    ui.close_menu();
-                                }
-                            });
-                        }
-                        if response.double_clicked()
-                            && (!browsing || !self.sessions.refreshing(&p.id))
-                        {
-                            if browsing {
-                                let mut x = p.clone();
-                                x.db = t.clone();
-                                self.connect(&c, x)
-                            } else {
-                                self.open(p.clone(), Some(item))
-                            }
-                        }
-                    }
-                });
         }
     }
     fn close_tabs(&mut self, action: workspace::CloseTabs) {
@@ -1118,9 +898,9 @@ impl App {
                 if !p.db.is_empty() {
                     ui.label(RichText::new(&p.db).color(brand::accent(ui)));
                     ui.weak(if p.engine == MongoDB {
-                        "双击左侧集合打开查询"
+                        "在对象浏览器中双击集合打开查询"
                     } else {
-                        "双击左侧表打开查询"
+                        "在对象浏览器中双击表打开查询"
                     });
                     ui.add_space(6.);
                     if primary(ui, "新建查询").clicked() {
@@ -1137,7 +917,7 @@ impl App {
                     ui.weak("没有可见的数据库，请检查账号权限");
                 } else {
                     ui.weak(format!(
-                        "共 {count} 个数据库，双击左侧库名查看{}",
+                        "共 {count} 个数据库，在对象浏览器中双击库名查看{}",
                         if p.engine == MongoDB { "集合" } else { "表" }
                     ));
                 }
@@ -1656,7 +1436,9 @@ fn opening_a_table_only_prepares_the_query() {
     for engine in [Postgres, ClickHouse, MongoDB, TDengine] {
         let mut p = engine.new_profile();
         p.db = "app".into();
+        app.catalog_open = true;
         app.open(p, Some(("public".into(), "devices".into())));
+        assert!(!app.catalog_open);
         let t = &app.tabs[app.idx];
         assert!(t.job.is_none() && t.status.is_empty());
         assert_eq!(t.table, "devices");
@@ -1771,4 +1553,81 @@ fn sidebar_width_changes_only_on_drag() {
     assert_eq!(render(&mut app, vec![button(246., false)]), 246.);
     app.disconnect(&p.id);
     assert_eq!(render(&mut app, vec![]), 246.);
+}
+
+#[test]
+fn catalog_drawer_tracks_connection_and_preserves_workspace_width() {
+    let ctx = Context::default();
+    let mut app = App::new(&ctx);
+    let mut p = Postgres.new_profile();
+    p.db = "catalog_fixture".into();
+    app.list = vec![p.clone()];
+    let render = |app: &mut App, events| {
+        let frame = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1220., 790.))),
+                events,
+                ..Default::default()
+            },
+            |c| {
+                app.connection_panel(c);
+                assert_eq!(c.available_rect().width(), 942.);
+                CentralPanel::default().show(c, |ui| app.center(ui));
+            },
+        );
+        frame
+            .shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                Shape::Text(t) => Some((
+                    t.galley.text().to_owned(),
+                    t.visual_bounding_rect().center(),
+                )),
+                _ => None,
+            })
+            .collect::<std::collections::HashMap<_, _>>()
+    };
+    let click = |pos| {
+        vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    };
+    let offline = render(&mut app, vec![]);
+    assert!(!offline.contains_key("对象浏览器"));
+    app.accept_verified(p.clone(), Grid::default());
+    render(&mut app, vec![]);
+    let open = render(&mut app, vec![]);
+    assert!(open.get("对象浏览器").is_some_and(|pos| pos.x > 850.));
+    assert!(open["搜索对象"].x > 850.);
+    app.filter = "retained".into();
+    render(&mut app, click(open["收起"]));
+    render(&mut app, vec![]);
+    let closed = render(&mut app, vec![]);
+    assert!(!closed.contains_key("收起"));
+    assert!(closed["对象浏览器"].x > 1100.);
+    assert_eq!(open["新建查询"], closed["新建查询"]);
+    assert_eq!(open["历史"], closed["历史"]);
+    render(&mut app, click(closed["对象浏览器"]));
+    render(&mut app, vec![]);
+    assert!(render(&mut app, vec![]).contains_key("收起"));
+    assert_eq!(app.filter, "retained");
+    render(&mut app, click(open["对象浏览器"]));
+    assert!(app.catalog_open);
+    render(&mut app, click(pos2(450., 180.)));
+    assert!(!app.catalog_open);
+    assert_eq!(app.filter, "retained");
+    app.disconnect(&p.id);
+    assert!(!render(&mut app, vec![]).contains_key("对象浏览器"));
 }

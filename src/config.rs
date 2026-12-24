@@ -375,6 +375,7 @@ fn clear_directory(dir: &std::path::Path) -> Result<()> {
             .strip_prefix("profiles.")
             .or_else(|| name.strip_prefix("favorites."))
             .or_else(|| name.strip_prefix("history."))
+            .or_else(|| name.strip_prefix("sidebar."))
             .or_else(|| name.strip_prefix("shortcut."))
             .or_else(|| name.strip_prefix("mcp-permissions."))
             .or_else(|| name.strip_prefix("guard-codex."))
@@ -392,6 +393,7 @@ fn clear_directory(dir: &std::path::Path) -> Result<()> {
             )
             || name == "theme"
             || name == "menu-hidden"
+            || name == "sidebar.json"
             || name == "shortcut.json"
             || name == "mcp-permissions.json"
             || temporary
@@ -417,6 +419,8 @@ fn cleanup_is_scoped_and_repeatable() -> Result<()> {
     fs::write(dir.join("favorites.432.tmp"), "")?;
     fs::write(dir.join("theme"), "dark")?;
     fs::write(dir.join("menu-hidden"), "")?;
+    fs::write(dir.join("sidebar.json"), "[]")?;
+    fs::write(dir.join("sidebar.432.tmp"), "")?;
     fs::write(dir.join("shortcut.json"), "")?;
     fs::write(dir.join("mcp-permissions.json"), "{}")?;
     fs::write(dir.join("mcp-permissions.432.tmp"), "")?;

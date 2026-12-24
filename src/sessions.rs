@@ -18,7 +18,7 @@ pub struct Session {
 pub struct Sessions {
     pub mcp: mcp::Bridge,
     pub open: HashMap<String, Session>,
-    expanded: Vec<config::Engine>,
+    collapsed: Vec<config::Engine>,
     pending: HashMap<String, Request>,
     errors: HashMap<String, (Profile, bool, String)>,
     // Only the last requested connection can take focus when its catalog arrives.
@@ -34,6 +34,29 @@ pub enum Status {
 }
 
 impl Sessions {
+    pub fn load() -> Self {
+        let collapsed = std::fs::read(config::file().with_file_name("sidebar.json"))
+            .ok()
+            .and_then(|data| serde_json::from_slice(&data).ok())
+            .unwrap_or_default();
+        Self {
+            collapsed,
+            ..Self::default()
+        }
+    }
+
+    fn toggle_group(&mut self, engine: config::Engine) -> anyhow::Result<()> {
+        if self.collapsed.contains(&engine) {
+            self.collapsed.retain(|e| *e != engine);
+        } else {
+            self.collapsed.push(engine);
+        }
+        config::atomic_write(
+            &config::file().with_file_name("sidebar.json"),
+            &serde_json::to_vec(&self.collapsed)?,
+        )
+    }
+
     pub fn status(&self, id: &str) -> Status {
         if self.pending.contains_key(id) {
             if self.open.contains_key(id) {
@@ -246,6 +269,9 @@ impl App {
     }
     pub(super) fn accept_catalog(&mut self, p: Profile, browsing: bool, grid: Grid, focus: bool) {
         let id = p.id.clone();
+        if focus && !self.sessions.open.contains_key(&id) {
+            self.catalog_open = true;
+        }
         self.sessions.errors.remove(&id);
         if !browsing {
             self.quick.follow_database(&p);
@@ -449,37 +475,32 @@ impl App {
         let c = ui.ctx().clone();
         ScrollArea::vertical()
             .id_salt("connections-list")
-            .max_height((ui.available_height() * 0.45).max(115.))
+            .max_height((ui.available_height() * 0.54).max(115.))
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.;
                 for (engine, indices) in connection_groups(&self.list) {
-                    let grouped = indices.len() > 1;
-                    if grouped {
-                        let online = indices
-                            .iter()
-                            .filter(|&&i| self.sessions.open.contains_key(&self.list[i].id))
-                            .count();
-                        let current = self.active.as_ref().is_some_and(|p| p.engine == engine);
-                        let mut expanded = self.sessions.expanded.contains(&engine);
-                        if workspace::connection_group(
-                            ui,
-                            &self.brand,
-                            engine,
-                            indices.len(),
-                            online,
-                            current,
-                            expanded,
-                        ) {
-                            expanded = !expanded;
-                            if expanded {
-                                self.sessions.expanded.push(engine);
-                            } else {
-                                self.sessions.expanded.retain(|e| *e != engine);
-                            }
-                        }
-                        if !expanded {
-                            continue;
-                        }
+                    let online = indices
+                        .iter()
+                        .filter(|&&i| self.sessions.open.contains_key(&self.list[i].id))
+                        .count();
+                    let current = self.active.as_ref().is_some_and(|p| p.engine == engine);
+                    let expanded = !self.sessions.collapsed.contains(&engine);
+                    if workspace::connection_group(
+                        ui,
+                        &self.brand,
+                        engine,
+                        indices.len(),
+                        online,
+                        current,
+                        expanded,
+                    ) && let Err(error) = self.sessions.toggle_group(engine)
+                    {
+                        self.warning = format!("未能保存分组状态：{error}");
                     }
+                    if self.sessions.collapsed.contains(&engine) {
+                        continue;
+                    }
+                    let last = indices.last().copied();
                     for i in indices {
                         let mut p = self.list[i].clone();
                         let selected = self.active.as_ref().is_some_and(|a| a.id == p.id);
@@ -487,12 +508,11 @@ impl App {
                         let opened = self.sessions.open.get(&p.id).map(|s| s.profile.clone());
                         let row = workspace::connection(
                             ui,
-                            &self.brand,
                             opened.as_ref().unwrap_or(&p),
                             selected,
                             status,
                             self.sessions.mcp.enabled(&p.id),
-                            grouped,
+                            last == Some(i),
                         );
                         if let Some((_, _, err)) = self
                             .sessions
@@ -534,6 +554,7 @@ impl App {
                                     self.load_catalog(&c, retry, browsing)
                                 }
                             } else if let Some(prior) = opened {
+                                self.catalog_open = true;
                                 self.activate(prior)
                             } else if self.prepare_connection(&mut p) {
                                 self.connect(&c, p)
@@ -576,7 +597,7 @@ mod tests {
     }
 
     #[test]
-    fn groups_preserve_profiles_and_start_closed() {
+    fn groups_preserve_profile_order() {
         let profiles =
             [MongoDB, Postgres, MongoDB, ClickHouse, TDengine, Postgres].map(|e| e.new_profile());
         assert_eq!(
@@ -588,8 +609,48 @@ mod tests {
                 (TDengine, vec![4])
             ]
         );
-        assert!(Sessions::default().expanded.is_empty());
         assert!(connection_groups(&[]).is_empty());
+    }
+    #[test]
+    fn single_and_multiple_connections_start_in_expanded_groups() {
+        let c = Context::default();
+        let mut app = App::new(&c);
+        app.sessions = Sessions::default();
+        app.list = [Postgres, ClickHouse, Postgres]
+            .into_iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let mut p = e.new_profile();
+                p.name = format!("db-{i}");
+                p
+            })
+            .collect();
+        let draw = |app: &mut App| {
+            c.run(RawInput::default(), |c| {
+                CentralPanel::default().show(c, |ui| app.connections(ui));
+            })
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+        };
+        let labels = draw(&mut app);
+        for expected in ["PostgreSQL", "2", "db-0", "db-2", "ClickHouse", "1", "db-1"] {
+            assert!(
+                labels.iter().any(|s| s == expected),
+                "missing {expected} in {labels:?}"
+            );
+        }
+        app.accept_verified(app.list[0].clone(), Grid::default());
+        app.sessions.collapsed.push(Postgres);
+        let labels = draw(&mut app);
+        assert!(labels.iter().any(|s| s == "1/2"));
+        assert!(labels.iter().any(|s| s == "db-1"));
+        assert!(!labels.iter().any(|s| s == "db-0" || s == "db-2"));
+        assert_eq!(app.sessions.status(&app.list[0].id), Status::Online);
     }
     #[test]
     fn refreshing_keeps_active_connection_and_search() {
