@@ -78,57 +78,114 @@ pub fn picker(ui: &mut Ui, remember: &mut bool) {
         mode_picker(ui, remember)
     });
 }
+fn password_eye(ui: &mut Ui, center: Pos2, visible: bool) -> Response {
+    let rect = Rect::from_center_size(center, vec2(32., 32.));
+    let label = if visible {
+        "隐藏密码"
+    } else {
+        "显示密码"
+    };
+    let r = ui
+        .interact(rect, Id::new("password-eye"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(label);
+    r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
+    let color = if visible || r.hovered() || r.has_focus() {
+        brand::accent(ui)
+    } else {
+        brand::muted(ui)
+    };
+    let painter = ui.painter();
+    if r.hovered() || r.has_focus() {
+        painter.rect_filled(rect.shrink(3.), 6., color.gamma_multiply(0.09));
+    }
+    let stroke = Stroke::new(1.45_f32, color);
+    for h in [-7.5, 7.5] {
+        painter.add(epaint::CubicBezierShape::from_points_stroke(
+            [
+                center - vec2(9., 0.),
+                center + vec2(-4.5, h),
+                center + vec2(4.5, h),
+                center + vec2(9., 0.),
+            ],
+            false,
+            Color32::TRANSPARENT,
+            stroke,
+        ));
+    }
+    painter.circle_stroke(center, 2.4, stroke);
+    if !visible {
+        painter.line_segment([center - vec2(7., 7.), center + vec2(7., 7.)], stroke);
+    }
+    r
+}
+
 impl App {
     pub(super) fn clear_profile_notice(&mut self) {
+        self.password_preview = None;
         self.notice.clear();
     }
     pub(super) fn profile_error(&mut self, error: anyhow::Error) {
         self.notice = error.to_string();
     }
 
-    pub(super) fn password_field(
-        &self,
-        ui: &mut Ui,
-        width: f32,
-        label: &str,
-        p: &mut Profile,
-    ) -> Response {
-        let origin = ui.available_rect_before_wrap().min;
-        let response = field(ui, width, label, &mut p.password, true);
-        let rect = Rect::from_min_size(origin + vec2(width - 54., 0.), vec2(54., 18.));
-        let hold = ui
-            .interact(rect, response.id.with("preview"), Sense::click_and_drag())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        ui.painter().text(
-            rect.right_center(),
-            Align2::RIGHT_CENTER,
-            "按住查看",
-            FontId::proportional(12.),
-            brand::accent(ui),
-        );
-        if hold.is_pointer_button_down_on()
-            && hold.contains_pointer()
-            && ui.input(|i| i.focused && i.pointer.primary_down())
-        {
-            // Never put a decrypted value into the editor, its undo stack or the clipboard.
-            let mut candidate = p.clone();
-            let saved = self.login.is_none() && p.has_saved_password();
-            let failed = saved && candidate.resolve_password(&self.list).is_err();
-            let plain = zeroize::Zeroizing::new(std::mem::take(&mut candidate.password));
-            let text = if failed {
-                "无法读取已保存的密码，请重新输入"
-            } else if plain.is_empty() {
-                "尚未输入密码"
-            } else {
-                plain.as_str()
-            };
-            show_tooltip_for(ui.ctx(), ui.layer_id(), hold.id, &rect, |ui| {
-                ui.add(
-                    Label::new(RichText::new(text).monospace())
-                        .wrap()
-                        .selectable(false),
+    pub(super) fn password_field(&mut self, ui: &mut Ui, width: f32, p: &mut Profile) -> Response {
+        let saved = self.login.is_none() && p.has_saved_password();
+        let visible = self.password_preview.is_some();
+        let mut render_plain = |ui: &Ui, text: &str, _: f32| {
+            ui.painter().layout_no_wrap(
+                text.to_owned(),
+                TextStyle::Body.resolve(ui.style()),
+                ui.visuals().text_color(),
+            )
+        };
+        // Only override painting. Password mode keeps clipboard copying disabled,
+        // and the separate preview leaves the draft untouched until an edit.
+        let buffer = if saved && let Some(value) = &mut self.password_preview {
+            &mut **value
+        } else {
+            &mut p.password
+        };
+        let mut editor = input(buffer, width - 34., true);
+        if visible {
+            editor = editor.layouter(&mut render_plain);
+        } else {
+            editor = editor.font(TextStyle::Monospace);
+            if saved {
+                editor = editor.hint_text(
+                    RichText::new("••••••••")
+                        .monospace()
+                        .color(ui.visuals().text_color()),
                 );
-            });
+            }
+        }
+        let response = framed_input(ui, width, "密码", editor, true);
+        if response.changed() && visible {
+            if saved && let Some(value) = &mut self.password_preview {
+                p.password = std::mem::take(&mut **value);
+            }
+            if p.password.is_empty() {
+                self.password_preview = None;
+            }
+        }
+        let center = response.rect.right_center() + vec2(INPUT_PADDING.right as f32 + 16., 0.);
+        if password_eye(ui, center, visible).clicked() {
+            if visible {
+                self.password_preview = None;
+            } else if saved {
+                let mut candidate = p.clone();
+                match candidate.resolve_password(&self.list) {
+                    Ok(()) => {
+                        self.password_preview = Some(zeroize::Zeroizing::new(candidate.password))
+                    }
+                    Err(_) => {
+                        self.notice = "无法读取已保存的密码，可重新输入。原密码已保留。".into()
+                    }
+                }
+            } else {
+                self.password_preview = Some(Default::default());
+            }
+            ui.ctx().request_repaint();
         }
         response
     }
@@ -238,7 +295,7 @@ impl App {
                 ui.add_space(4.);
                 let mut enter = false;
                 ui.add_enabled_ui(!self.saving, |ui| {
-                    let response = self.password_field(ui, 360., "密码", p);
+                    let response = self.password_field(ui, 360., p);
                     if self.focus_password {
                         response.request_focus();
                         self.focus_password = false;

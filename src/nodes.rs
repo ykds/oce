@@ -224,12 +224,12 @@ impl NodeForm {
             ui.push_id(("node", i), |ui| {
                 ui.horizontal_top(|ui| {
                     let width = if multi { 335. } else { 276. };
-                    let r = crate::field(ui, width, "主机", host, false)
+                    let r = crate::field(ui, width, "主机", host)
                         .on_hover_text("粘贴逗号或换行分隔的地址列表可替换所有节点。MongoDB 支持无凭据的 mongodb:// URI");
                     if ui.memory(|m| m.has_focus(r.id)) {
                         self.focused_host = Some((r.id, i));
                     }
-                    crate::field(ui, 96., "端口", &mut self.ports[i], false);
+                    crate::field(ui, 96., "端口", &mut self.ports[i]);
                     *port = self.ports[i].trim().parse().unwrap_or(0);
                     ui.vertical(|ui| {
                         ui.add_space(23.);
@@ -290,13 +290,7 @@ impl NodeForm {
                 (Nearest, "最近节点"),
             ];
             ui.horizontal_top(|ui| {
-                crate::field(
-                    ui,
-                    242.,
-                    "副本集名称（选填）",
-                    &mut p.cluster.replica_set,
-                    false,
-                );
+                crate::field(ui, 242., "副本集名称（选填）", &mut p.cluster.replica_set);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 4.;
                     ui.label(
