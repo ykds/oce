@@ -81,41 +81,59 @@ pub fn picker(ui: &mut Ui, remember: &mut bool) {
 impl App {
     pub(super) fn clear_profile_notice(&mut self) {
         self.notice.clear();
-        #[cfg(target_os = "macos")]
-        {
-            self.offer_keychain = false;
-        }
     }
     pub(super) fn profile_error(&mut self, error: anyhow::Error) {
-        #[cfg(target_os = "macos")]
-        {
-            self.offer_keychain = error.is::<local_password::KeychainUnavailable>();
-        }
         self.notice = error.to_string();
     }
-    pub(super) fn profile_notice(&mut self, ui: &mut Ui) {
-        #[cfg(target_os = "macos")]
-        if self.offer_keychain {
-            ui.horizontal(|ui| {
-                if ui
-                    .button("授权钥匙串")
-                    .on_hover_text("请求 macOS 允许读取已有主密钥。不会自动保存或连接。")
-                    .clicked()
-                {
-                    match local_password::authorize_edit() {
-                        Ok(()) => {
-                            self.offer_keychain = false;
-                            self.notice = "已授权，请重新测试或保存连接。".into();
-                        }
-                        Err(_) => {
-                            self.notice = "未获得钥匙串访问权限。修改仍在表单中，可重试。".into()
-                        }
-                    }
-                }
-                ui.label(&self.notice);
+
+    pub(super) fn password_field(
+        &self,
+        ui: &mut Ui,
+        width: f32,
+        label: &str,
+        p: &mut Profile,
+    ) -> Response {
+        let origin = ui.available_rect_before_wrap().min;
+        let response = field(ui, width, label, &mut p.password, true);
+        let rect = Rect::from_min_size(origin + vec2(width - 54., 0.), vec2(54., 18.));
+        let hold = ui
+            .interact(rect, response.id.with("preview"), Sense::click_and_drag())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        ui.painter().text(
+            rect.right_center(),
+            Align2::RIGHT_CENTER,
+            "按住查看",
+            FontId::proportional(12.),
+            brand::accent(ui),
+        );
+        if hold.is_pointer_button_down_on()
+            && hold.contains_pointer()
+            && ui.input(|i| i.focused && i.pointer.primary_down())
+        {
+            // Never put a decrypted value into the editor, its undo stack or the clipboard.
+            let mut candidate = p.clone();
+            let saved = self.login.is_none() && p.has_saved_password();
+            let failed = saved && candidate.resolve_password(&self.list).is_err();
+            let plain = zeroize::Zeroizing::new(std::mem::take(&mut candidate.password));
+            let text = if failed {
+                "无法读取已保存的密码，请重新输入"
+            } else if plain.is_empty() {
+                "尚未输入密码"
+            } else {
+                plain.as_str()
+            };
+            show_tooltip_for(ui.ctx(), ui.layer_id(), hold.id, &rect, |ui| {
+                ui.add(
+                    Label::new(RichText::new(text).monospace())
+                        .wrap()
+                        .selectable(false),
+                );
             });
-            return;
         }
+        response
+    }
+
+    pub(super) fn profile_notice(&mut self, ui: &mut Ui) {
         ScrollArea::vertical().max_height(42.).show(ui, |ui| {
             ui.label(&self.notice);
         });
@@ -123,6 +141,9 @@ impl App {
     pub fn prompt(&mut self, mut p: Profile, login: Login, message: &str) {
         self.clear_profile_notice();
         p.password = String::new();
+        if login == Login::Temporary {
+            p.remember = false;
+        }
         self.login = Some(login);
         self.focus_password = true;
         self.test = None;
@@ -167,10 +188,10 @@ impl App {
             "该连接有待提交修改，请先确认写入或刷新放弃修改"
         );
         // Saving with remember=false would delete the existing ciphertext.
-        if self.login != Some(Login::Temporary) {
+        if self.login != Some(Login::Temporary) || (p.remember && !p.password.is_empty()) {
             let mut verified = p.clone();
             verified.needs_password = !p.password.is_empty();
-            config::save(&mut self.list, &verified, false)?;
+            config::save_verified(&mut self.list, &verified)?;
         }
         for tab in &mut self.tabs {
             if tab.p.id == p.id {
@@ -217,14 +238,15 @@ impl App {
                 ui.add_space(4.);
                 let mut enter = false;
                 ui.add_enabled_ui(!self.saving, |ui| {
-                    let response = field(ui, 360., "密码", &mut p.password, true);
+                    let response = self.password_field(ui, 360., "密码", p);
                     if self.focus_password {
                         response.request_focus();
                         self.focus_password = false;
                     }
                     enter = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                     if self.login == Some(Login::Temporary) {
-                        ui.label("仅本次连接使用，不会覆盖已保存的密码。");
+                        ui.checkbox(&mut p.remember, "验证成功后记住密码");
+                        ui.weak("不勾选则仅本次使用，保留原密码。");
                     } else {
                         mode_picker(ui, &mut p.remember);
                     }

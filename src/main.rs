@@ -300,8 +300,6 @@ struct App {
     test: Option<Job>,
     draft: Option<Profile>,
     login: Option<auth::Login>,
-    #[cfg(target_os = "macos")]
-    offer_keychain: bool,
     focus_password: bool,
     saving: bool,
     nodes: nodes::NodeForm,
@@ -517,8 +515,6 @@ impl App {
             test: None,
             draft: None,
             login: None,
-            #[cfg(target_os = "macos")]
-            offer_keychain: false,
             focus_password: false,
             saving: false,
             nodes: Default::default(),
@@ -682,7 +678,7 @@ impl App {
                                         } else {
                                             "密码"
                                         };
-                                        field(ui, w, label, &mut p.password, true);
+                                        self.password_field(ui, w, label, &mut p);
                                         if p.engine == MongoDB {
                                             field(ui, w, "认证库", &mut p.auth, false);
                                         }

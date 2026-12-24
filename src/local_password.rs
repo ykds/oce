@@ -17,8 +17,15 @@ pub const KEY_FILE: &str = "password.key";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Encrypted {
+    // Legacy ciphertext always uses the first entry in password.key.
+    #[serde(default, skip_serializing_if = "first_slot")]
+    slot: usize,
     nonce: [u8; 12],
     ciphertext: Vec<u8>,
+}
+
+fn first_slot(slot: &usize) -> bool {
+    *slot == 0
 }
 
 fn random(bytes: &mut [u8]) -> Result<()> {
@@ -130,7 +137,7 @@ impl<S: Store> Store for Session<S> {
 
 enum Source {
     Local(Material),
-    Keychain(String),
+    Keychain(Vec<String>),
 }
 
 fn source(dir: &Path) -> Result<Option<Source>> {
@@ -154,19 +161,35 @@ fn source(dir: &Path) -> Result<Option<Source>> {
         ensure!(!key.starts_with(PREFIX), "钥匙串索引不完整");
         return Ok(Some(Source::Local(key)));
     }
-    ensure!(meta.len() == (PREFIX.len() + 32) as u64, "密钥文件格式错误");
-    let mut bytes = vec![0; PREFIX.len() + 32];
+    ensure!(
+        (PREFIX.len() + 32..=65536).contains(&(meta.len() as usize)),
+        "密钥文件格式错误"
+    );
+    let mut bytes = vec![0; meta.len() as usize];
     input.read_exact(&mut bytes)?;
-    let id = bytes
+    let ids = bytes
         .strip_prefix(PREFIX)
-        .filter(|id| id.iter().all(u8::is_ascii_hexdigit))
         .ok_or_else(|| anyhow!("钥匙串索引损坏"))?;
-    Ok(Some(Source::Keychain(std::str::from_utf8(id)?.to_owned())))
+    let ids = std::str::from_utf8(ids)?
+        .split(':')
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    ensure!(
+        ids.iter()
+            .all(|id| id.len() == 32 && id.as_bytes().iter().all(u8::is_ascii_hexdigit)),
+        "钥匙串索引损坏"
+    );
+    Ok(Some(Source::Keychain(ids)))
 }
 
-// Replace only the key file, after verifying a fresh read from Keychain. Old
-// ciphertext and its associated data are never rewritten during migration.
-fn install(dir: &Path, store: &mut impl Store, key: &Material, new: bool) -> Result<()> {
+enum Install<'a> {
+    New,
+    Migrate,
+    Append(&'a [String]),
+}
+
+// Publish only after a fresh readback. Append never changes an older slot.
+fn install(dir: &Path, store: &mut impl Store, key: &Material, mode: Install<'_>) -> Result<()> {
     let mut bytes = [0; 16];
     random(&mut bytes)?;
     let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
@@ -175,7 +198,15 @@ fn install(dir: &Path, store: &mut impl Store, key: &Material, new: bool) -> Res
         ensure!(store.read(&id)?[..] == key[..], "钥匙串回读校验失败");
         let path = dir.join(KEY_FILE);
         let marker = [PREFIX, id.as_bytes()].concat();
-        if new {
+        if let Install::Append(previous) = mode {
+            ensure!(
+                matches!(source(dir)?, Some(Source::Keychain(ref ids)) if ids == previous),
+                "主密钥已变更，请重新打开"
+            );
+            let marker = [PREFIX, previous.join(":").as_bytes(), b":", id.as_bytes()].concat();
+            ensure!(marker.len() <= 65536, "钥匙串索引已满");
+            crate::config::atomic_write(&path, &marker)?;
+        } else if matches!(mode, Install::New) {
             let mut file = fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
@@ -206,7 +237,7 @@ fn migrate(dir: &Path, store: &mut impl Store, profiles: &[Profile]) -> Result<(
         anyhow::bail!("没有需要迁移的本地密钥")
     };
     verify_profiles(profiles, &key)?;
-    install(dir, store, &key, false)
+    install(dir, store, &key, Install::Migrate)
 }
 pub fn migrate_local() -> Result<()> {
     let profiles = crate::config::load()?;
@@ -241,7 +272,18 @@ pub fn verify_protected() -> Result<()> {
     match source(crate::config::file().parent().unwrap())? {
         Some(Source::Local(_)) => anyhow::bail!("请先迁移本地主密钥"),
         // Restoring directory access requires fresh proof of Keychain access.
-        Some(Source::Keychain(id)) => verify_profiles(&profiles, &Vault.read(&id)?)?,
+        Some(Source::Keychain(ids)) => {
+            let mut vault = Session::new(Vault);
+            for p in &profiles {
+                if let Some(secret) = &p.encrypted {
+                    let id = ids
+                        .get(secret.slot)
+                        .ok_or_else(|| anyhow!("主密钥索引无效"))?;
+                    let _plain = Zeroizing::new(secret.open_with(p, cipher(&vault.read(id)?)?)?);
+                }
+            }
+            vault.read(ids.last().unwrap())?;
+        }
         None => ensure!(
             !profiles.iter().any(|p| p.encrypted.is_some()),
             "找不到已保存密码的主密钥"
@@ -251,8 +293,10 @@ pub fn verify_protected() -> Result<()> {
 }
 pub fn remove_master(dir: &Path) -> Result<()> {
     ensure!(!dir.is_symlink(), "配置目录不能是符号链接");
-    if let Some(Source::Keychain(id)) = source(dir)? {
-        SESSION.with_borrow_mut(|session| session.remove(&id))?;
+    if let Some(Source::Keychain(ids)) = source(dir)? {
+        for id in ids {
+            SESSION.with_borrow_mut(|session| session.remove(&id))?;
+        }
     }
     Ok(())
 }
@@ -264,26 +308,8 @@ pub(crate) struct KeychainUnavailable;
 #[cfg(target_os = "macos")]
 impl std::fmt::Display for KeychainUnavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("需要访问钥匙串才能使用或保存密码，原配置未更改。")
+        f.write_str("无法读取原密码，请重新输入数据库密码并选择「保存并连接」。")
     }
-}
-
-// Only an explicit click in the editor may request interactive access.
-// Never create a replacement key when an index is missing or unreadable.
-#[cfg(target_os = "macos")]
-fn authorize_existing(dir: &Path, session: &mut impl Store) -> Result<()> {
-    let Some(Source::Keychain(id)) = source(dir)? else {
-        anyhow::bail!("未找到钥匙串索引，原配置未更改。");
-    };
-    session.read(&id)?;
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-pub fn authorize_edit() -> Result<()> {
-    SESSION.with_borrow_mut(|session| {
-        authorize_existing(crate::config::file().parent().unwrap(), session)
-    })
 }
 
 // Only ordinary password operations are silent. Explicit migration and
@@ -300,21 +326,70 @@ fn without_keychain_ui<T>(operation: impl FnOnce() -> Result<T>) -> Result<T> {
     operation()
 }
 
+#[derive(Clone, Copy)]
+enum Purpose {
+    Open(usize),
+    Save { create: bool, verified: bool },
+}
+
+#[cfg(test)]
 fn load(dir: &Path, create: bool, store: &mut impl Store) -> Result<LessSafeKey> {
+    Ok(select_key(
+        dir,
+        Purpose::Save {
+            create,
+            verified: false,
+        },
+        store,
+    )?
+    .1)
+}
+
+fn select_key(
+    dir: &Path,
+    purpose: Purpose,
+    store: &mut impl Store,
+) -> Result<(usize, LessSafeKey)> {
+    let mut slot = 0;
     let material = match source(dir)? {
-        Some(Source::Keychain(id)) => store
-            .read(&id)
-            .map_err(|e| e.context(KeychainUnavailable))?,
-        Some(Source::Local(key)) => key,
+        Some(Source::Keychain(ids)) => {
+            slot = match purpose {
+                Purpose::Open(index) => index,
+                Purpose::Save { .. } => ids.len() - 1,
+            };
+            let id = ids.get(slot).ok_or_else(|| anyhow!("主密钥索引无效"))?;
+            match store.read(id) {
+                Ok(key) => key,
+                Err(_) if matches!(purpose, Purpose::Save { verified: true, .. }) => {
+                    let mut key = Zeroizing::new([0; 32]);
+                    random(&mut key[..])?;
+                    install(dir, store, &key, Install::Append(&ids))
+                        .map_err(|_| anyhow!("未能静默保存新密钥，原密码已保留。"))?;
+                    slot = ids.len();
+                    key
+                }
+                Err(e) => return Err(e.context(KeychainUnavailable)),
+            }
+        }
+        Some(Source::Local(key)) => {
+            ensure!(
+                !matches!(purpose,Purpose::Open(i) if i!=0),
+                "主密钥索引无效"
+            );
+            key
+        }
         None => {
-            ensure!(create, "找不到主密钥文件");
+            ensure!(
+                matches!(purpose, Purpose::Save { create: true, .. }),
+                "找不到主密钥文件"
+            );
             let mut key = Zeroizing::new([0; 32]);
             random(&mut key[..])?;
-            install(dir, store, &key, true)?;
+            install(dir, store, &key, Install::New)?;
             key
         }
     };
-    cipher(&material)
+    Ok((slot, cipher(&material)?))
 }
 fn cipher(material: &Material) -> Result<LessSafeKey> {
     Ok(LessSafeKey::new(
@@ -323,10 +398,10 @@ fn cipher(material: &Material) -> Result<LessSafeKey> {
     ))
 }
 
-fn key(dir: &Path, create: bool) -> Result<LessSafeKey> {
+fn key(dir: &Path, purpose: Purpose) -> Result<(usize, LessSafeKey)> {
     // The mirror and legacy fixtures use disposable file keys, never the login keychain.
     #[cfg(any(test, feature = "mirror"))]
-    if create && source(dir)?.is_none() {
+    if matches!(purpose, Purpose::Save { create: true, .. }) && source(dir)?.is_none() {
         let mut key = Zeroizing::new([0; 32]);
         random(&mut key[..])?;
         fs::OpenOptions::new()
@@ -336,7 +411,7 @@ fn key(dir: &Path, create: bool) -> Result<LessSafeKey> {
             .open(dir.join(KEY_FILE))?
             .write_all(&key[..])?;
     }
-    let load_key = || SESSION.with_borrow_mut(|session| load(dir, create, session));
+    let load_key = || SESSION.with_borrow_mut(|session| select_key(dir, purpose, session));
     #[cfg(not(any(test, feature = "mirror")))]
     return without_keychain_ui(load_key);
     #[cfg(any(test, feature = "mirror"))]
@@ -367,10 +442,12 @@ impl Encrypted {
         Ok(binding(old)?.as_ref() == binding(draft)?.as_ref())
     }
 
-    pub fn seal(p: &Profile, dir: &Path, create: bool) -> Result<Self> {
+    pub fn seal(p: &Profile, dir: &Path, create: bool, verified: bool) -> Result<Self> {
+        Self::seal_with(p, key(dir, Purpose::Save { create, verified })?)
+    }
+    fn seal_with(p: &Profile, (slot, cipher): (usize, LessSafeKey)) -> Result<Self> {
         let mut nonce = [0; 12];
         random(&mut nonce)?;
-        let cipher = key(dir, create)?;
         let mut ciphertext = p.password.as_bytes().to_vec();
         cipher
             .seal_in_place_append_tag(
@@ -379,10 +456,14 @@ impl Encrypted {
                 &mut ciphertext,
             )
             .map_err(|_| anyhow!("密码加密失败"))?;
-        Ok(Self { nonce, ciphertext })
+        Ok(Self {
+            slot,
+            nonce,
+            ciphertext,
+        })
     }
     pub fn open(&self, p: &Profile, dir: &Path) -> Result<String> {
-        self.open_with(p, key(dir, false)?)
+        self.open_with(p, key(dir, Purpose::Open(self.slot))?.1)
     }
     fn open_with(&self, p: &Profile, cipher: LessSafeKey) -> Result<String> {
         let mut bytes = Zeroizing::new(self.ciphertext.clone());
@@ -463,6 +544,7 @@ mod tests {
         let error = load(&dir, false, &mut store).err().unwrap();
         p.needs_password = true;
         p.encrypted = Some(Encrypted {
+            slot: 0,
             nonce: [1; 12],
             ciphertext: vec![2; 32],
         });
@@ -483,8 +565,9 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert!(labels.iter().any(|s| s.contains("仅本次")));
-        assert!(!labels.contains(&"在本机记住密码"));
+        assert!(labels.contains(&"验证成功后记住密码"));
         let mut draft = app.draft.take().unwrap();
+        assert!(!draft.remember);
         draft.password = "temporary-fixture".into();
         app.commit_verified(&draft, Grid::default())?;
         assert_eq!(app.sessions.open[&p.id].profile.password, draft.password);
@@ -499,44 +582,88 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn edit_authorization_preserves_draft_and_reuses_existing_key() -> Result<()> {
+    fn editor_shows_password_only_while_held() {
         use eframe::egui::*;
-        let mut p = Postgres.new_profile();
-        let dir = std::env::temp_dir().join(format!("oce-edit-key-{}", p.id));
-        fs::create_dir(&dir)?;
-        let mut store = MockStore::default();
-        load(&dir, true, &mut store)?;
-        let original = fs::read(dir.join(KEY_FILE))?;
-        store.fail_read = true;
-        let mut session = Session::new(store);
-        let error = load(&dir, false, &mut session).err().unwrap();
         let c = Context::default();
         let mut app = crate::App::new(&c);
-        app.list = vec![p.clone()];
-        p.name = "edited".into();
-        p.password = "fixture".into();
+        let mut p = Postgres.new_profile();
+        p.password = "preview-fixture".into();
         app.edit(p);
-        app.profile_error(error);
-        let _ = c.run(RawInput::default(), |c| app.dialog(c));
-        let frame = c.run(RawInput::default(), |c| app.dialog(c));
-        assert!(
-            frame
-                .shapes
-                .iter()
-                .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "授权钥匙串"))
-        );
-        assert!(authorize_existing(&dir, &mut session).is_err());
-        assert!(session.cached.is_none());
-        assert_eq!(app.draft.as_ref().unwrap().name, "edited");
-        assert_eq!(app.draft.as_ref().unwrap().password, "fixture");
-        session.store.fail_read = false;
-        authorize_existing(&dir, &mut session)?;
-        session.store.fail_read = true;
-        load(&dir, false, &mut session)?;
-        assert_eq!(original, fs::read(dir.join(KEY_FILE))?);
-        fs::remove_file(dir.join(KEY_FILE))?;
-        assert!(authorize_existing(&dir, &mut session).is_err());
-        assert!(!dir.join(KEY_FILE).exists());
+        app.profile_error(anyhow!(KeychainUnavailable));
+        let mut render = |events| {
+            c.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |c| app.dialog(c),
+            )
+        };
+        render(vec![]);
+        render(vec![]);
+        let frame = render(vec![]);
+        let find = |f: &FullOutput, label: &str| {
+            f.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+        };
+        assert!(find(&frame, "授权钥匙串").is_none());
+        assert!(find(&frame, "preview-fixture").is_none());
+        let pos = find(&frame, "按住查看").unwrap();
+        let press = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        render(vec![Event::PointerMoved(pos), press(true)]);
+        assert!(find(&render(vec![]), "preview-fixture").is_some());
+        assert!(find(&render(vec![press(false)]), "preview-fixture").is_none());
+        assert_eq!(app.draft.unwrap().password, "preview-fixture");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn verified_recovery_survives_restart_and_keeps_old_connections() -> Result<()> {
+        let mut p = Postgres.new_profile();
+        let dir = std::env::temp_dir().join(format!("oce-recover-{}", p.id));
+        fs::create_dir(&dir)?;
+        let path = dir.join(KEY_FILE);
+        let mut store = MockStore::default();
+        let save = Purpose::Save {
+            create: false,
+            verified: true,
+        };
+        p.password = "older-fixture".into();
+        let old = Encrypted::seal_with(&p, (0, load(&dir, true, &mut store)?))?;
+        let marker = fs::read(&path)?;
+        let original = std::mem::take(&mut store.values);
+        assert!(select_key(&dir, Purpose::Open(0), &mut store).is_err());
+        assert!(load(&dir, false, &mut store).is_err());
+        store.fail_read = true;
+        assert!(select_key(&dir, save, &mut store).is_err());
+        assert!(store.values.is_empty());
+        assert_eq!(fs::read(&path)?, marker);
+        store.fail_read = false;
+        let mut recovered = Postgres.new_profile();
+        recovered.password = "replacement-fixture".into();
+        let new = Encrypted::seal_with(&recovered, select_key(&dir, save, &mut store)?)?;
+        assert_eq!(new.slot, 1);
+        assert_eq!(select_key(&dir, save, &mut store)?.0, 1);
+        assert_eq!(store.values.len(), 1);
+        assert!(fs::read(&path)?.starts_with(&marker));
+        let mut restarted = Session::new(store);
+        let saved: Encrypted = serde_json::from_slice(&serde_json::to_vec(&new)?)?;
+        let (_, key) = select_key(&dir, Purpose::Open(saved.slot), &mut restarted)?;
+        assert!(saved.open_with(&recovered, key)? == recovered.password);
+        assert!(select_key(&dir, Purpose::Open(0), &mut restarted).is_err());
+        restarted.store.values.extend(original);
+        let (_, key) = select_key(&dir, Purpose::Open(old.slot), &mut restarted)?;
+        assert!(old.open_with(&p, key)? == p.password);
+        fs::remove_file(path)?;
         fs::remove_dir(dir)?;
         Ok(())
     }
@@ -608,7 +735,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oce 密钥 {}", p.id));
         fs::create_dir(&dir)?;
         let path = dir.join(KEY_FILE);
-        let secret = Encrypted::seal(&p, &dir, true)?;
+        let secret = Encrypted::seal(&p, &dir, true, false)?;
         let original = Zeroizing::new(fs::read(&path)?);
         p.encrypted = Some(secret.clone());
         let mut store = MockStore::default();
