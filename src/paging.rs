@@ -2,8 +2,8 @@ use super::*;
 
 pub const SIZE: usize = 200;
 pub struct Page {
-    query: String,
-    collection: String,
+    pub query: String,
+    pub collection: String,
     pub index: usize,
     more: bool,
 }

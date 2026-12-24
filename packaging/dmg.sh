@@ -1,9 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source packaging/signing.sh
 app="$PWD/dist/OCE.app"
 icon="$app/Contents/Resources/OCE.icns"
-codesign --verify --strict "$app"
+verify_oce "$app"
 test -s "$icon"
 
 work=$(mktemp -d "$PWD/dist/.dmg.XXXXXXXX")
@@ -35,7 +36,7 @@ mounted=true
 GetFileInfo -a "$mount" | grep -q C
 cmp "$icon" "$mount/.VolumeIcon.icns"
 cmp "$app/Contents/MacOS/oce" "$mount/OCE.app/Contents/MacOS/oce"
-codesign --verify --strict "$mount/OCE.app"
+verify_oce "$mount/OCE.app"
 test "$(readlink "$mount/Applications")" = /Applications
 hdiutil detach "$mount"
 mounted=false

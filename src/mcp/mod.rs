@@ -5,7 +5,7 @@ mod permissions;
 pub use permissions::Permissions;
 use permissions::Policy;
 mod protocol;
-mod query;
+pub(crate) mod query;
 mod write;
 use crate::config::{self, Engine::*, Profile};
 use anyhow::{Result, bail, ensure};
@@ -192,6 +192,14 @@ impl Worker {
         a.remove("connection");
         if matches!(name.as_str(), "oce_insert" | "oce_update" | "oce_delete") {
             return self.write(&name, args["arguments"].take()).await;
+        }
+        if matches!(name.as_str(), "oce_favorites" | "oce_run_favorite") {
+            let params = crate::favorites::shared(&self.p, &name, a)?;
+            if name == "oce_favorites" {
+                return Ok(params);
+            }
+            self.policy.check(&name)?;
+            return self.run(params).await;
         }
         if name == "oce_tables" {
             let search = a

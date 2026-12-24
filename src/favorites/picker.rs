@@ -61,18 +61,16 @@ impl Picker {
                 Stroke::new(1.4_f32, muted),
             );
         }
+        let tip = format!("选择本库收藏查询  {}", Hotkey::Find.label(ui.ctx()));
         let reason = if t.job.is_some() {
             "请等待查询完成"
         } else if t.edit.dirty() || t.edit.busy() {
             "请先处理结果区的修改"
         } else {
-            "选择本库收藏查询  ⌘P"
+            &tip
         };
         let click = r.on_hover_text(reason).clicked();
-        if !self.open
-            && !t.edit.blocking()
-            && (click || ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::P)))
-        {
+        if !self.open && !t.edit.blocking() && (click || Hotkey::Find.consume(ui.ctx())) {
             if t.job.is_some() || t.edit.dirty() {
                 return;
             }

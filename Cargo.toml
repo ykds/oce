@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+chrono = "0.4"
 objc2-foundation = {version="0.3.2", default-features=false, features=["std","NSFileManager","NSError","NSString","NSURL"]}
 jsonc-parser = "0.32"
 toml_edit = "0.25.22"

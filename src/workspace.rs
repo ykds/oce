@@ -409,16 +409,24 @@ pub fn tools(ui: &mut Ui, name: &str, browsing: bool, pending: bool) -> (bool, b
 }
 
 pub fn search(ui: &mut Ui, filter: &mut String, browsing: bool) {
+    search_field(
+        ui,
+        filter,
+        if browsing {
+            "搜索数据库"
+        } else {
+            "搜索对象"
+        },
+    );
+}
+
+pub fn search_field(ui: &mut Ui, filter: &mut String, hint: &str) -> Response {
     let w = ui.available_width();
     let slot = ui.painter().add(Shape::Noop);
     let r = ui.add(
         TextEdit::singleline(filter)
             .frame(false)
-            .hint_text(if browsing {
-                "搜索数据库"
-            } else {
-                "搜索对象"
-            })
+            .hint_text(hint)
             .vertical_align(Align::Center)
             .min_size(vec2(w, 32.))
             .desired_width(w - 40.)
@@ -450,6 +458,7 @@ pub fn search(ui: &mut Ui, filter: &mut String, browsing: bool) {
     ui.painter().circle_stroke(q, 5., s);
     ui.painter()
         .line_segment([q + vec2(4., 4.), q + vec2(8., 8.)], s);
+    r
 }
 
 pub enum CloseTabs {
@@ -786,7 +795,12 @@ fn render_result(ui: &mut Ui, t: &mut Tab) {
                 let value = v.as_deref().unwrap_or("NULL");
                 let response = ui
                     .interact(cell, ui.id().with((t.id, i, j)), Sense::click())
-                    .on_hover_text("单击复制 · 双击编辑");
+                    .on_hover_ui(|ui| {
+                        ui.label("单击复制 · 双击编辑");
+                        if let Some(s) = crate::tools::stamp(value) {
+                            ui.label(s);
+                        }
+                    });
                 if grid.rows[i][j] != *v {
                     ui.painter()
                         .rect_filled(cell.shrink(2.), 5., blue.gamma_multiply(0.13));

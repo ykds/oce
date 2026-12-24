@@ -1,11 +1,11 @@
-//! Protect the whole private OCE directory. Keep only ownership metadata locally,
-//! never a backup of an agent's settings (they may contain credentials).
+//! Remove matching rules recorded by older releases. Never add client permissions.
 use super::*;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 const PROFILE: &str = "oce-protected";
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 struct Owned {
     file: PathBuf,
     added: Vec<String>,
@@ -17,44 +17,18 @@ struct Owned {
     codex_rules: std::collections::BTreeMap<String, bool>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Coverage {
-    Configured,
-    Partial,
-    Unavailable,
-}
-#[derive(Clone, Copy)]
-pub struct GuardStatus {
-    pub pending: bool,
-    pub migration: bool,
-    pub coverage: Coverage,
-}
 impl Owned {
     fn workspace_profile(&self) -> bool {
         self.legacy && self.previous.as_deref() == Some("workspace-write")
     }
-
-    fn migration(&self) -> bool {
-        self.added.iter().any(|v| {
-            v.starts_with(".permissions.deny=\"Edit(")
-                || (v == PROFILE && !self.workspace_profile())
-                || matches!(
-                    v.as_str(),
-                    ".sandbox.enabled"
-                        | ".sandbox.allowUnsandboxedCommands"
-                        | ".sandbox.autoAllowBashIfSandboxed"
-                        | ".enableTerminalSandbox"
-                )
-        })
-    }
 }
-pub struct Guard {
+pub struct LegacyGuard {
     agent: Agent,
     file: PathBuf,
     dir: PathBuf,
     record: PathBuf,
 }
-impl Guard {
+impl LegacyGuard {
     pub fn new(agent: Agent) -> Result<Self> {
         let home = agents::home()?;
         let dir = std::path::absolute(crate::config::file())?
@@ -81,7 +55,7 @@ impl Guard {
         })
     }
 
-    fn edit(&self, raw: &str, owned: &mut Owned, remove: bool) -> Result<(String, Coverage)> {
+    fn edit(&self, raw: &str, owned: &Owned) -> Result<String> {
         let dir = self
             .dir
             .to_str()
@@ -91,40 +65,14 @@ impl Guard {
             "目录含权限规则特殊字符"
         );
         if self.agent == Agent::Codex {
-            codex(raw, dir, owned, remove)
+            codex(raw, dir, owned)
         } else {
-            let output = settings(self.agent, raw, dir, owned, remove)?;
-            let doc: Value = serde_json::from_str(if output.trim().is_empty() {
-                "{}"
-            } else {
-                &output
-            })?;
-            let enabled = if self.agent == Agent::ClaudeCode {
-                doc["sandbox"]["enabled"] == true
-                    && doc["sandbox"]["allowUnsandboxedCommands"] == false
-            } else {
-                doc["enableTerminalSandbox"] == true
-            };
-            Ok((
-                output,
-                if enabled {
-                    Coverage::Configured
-                } else {
-                    Coverage::Partial
-                },
-            ))
+            settings(self.agent, raw, dir, owned)
         }
     }
 
     fn ownership(&self) -> Result<Owned> {
         let data = read(&self.record)?;
-        if data.is_empty() {
-            return Ok(Owned {
-                file: self.file.clone(),
-                created: !self.file.try_exists()?,
-                ..Default::default()
-            });
-        }
         let owned: Owned =
             serde_json::from_str(&data).map_err(|_| anyhow::anyhow!("保护记录异常"))?;
         ensure!(
@@ -134,171 +82,71 @@ impl Guard {
         Ok(owned)
     }
 
-    pub fn path(&self) -> &Path {
-        &self.file
-    }
-
-    pub fn status(&self) -> Result<GuardStatus> {
+    // An existing user-authored rule is not permission to remove it.
+    pub fn can_restore(&self) -> Result<bool> {
+        if !self.record.try_exists()? {
+            return Ok(false);
+        }
+        let owned = self.ownership()?;
         let raw = read(&self.file)?;
-        let mut owned = self.ownership()?;
-        let migration = owned.migration();
-        let (output, coverage) = self.edit(&raw, &mut owned, false)?;
-        Ok(GuardStatus {
-            pending: output != raw || migration,
-            coverage,
-            migration,
-        })
+        Ok(self.edit(&raw, &owned)? != raw)
     }
 
-    pub fn apply(&self, remove: bool) -> Result<()> {
-        if remove && !self.record.try_exists()? {
+    pub fn restore(&self) -> Result<()> {
+        if !self.record.try_exists()? {
             return Ok(());
         }
         ensure!(!self.dir.is_symlink(), "OCE 数据目录异常");
-        let mut owned = self.ownership()?;
+        let owned = self.ownership()?;
         let raw = read(&self.file)?;
-        let migration = owned.migration();
-        let (output, _) = self.edit(&raw, &mut owned, remove)?;
+        let output = self.edit(&raw, &owned)?;
         if output != raw {
-            for dir in [&self.dir as &Path, self.file.parent().unwrap()] {
-                fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(dir)?;
-                ensure!(!dir.is_symlink(), "配置目录为符号链接，请手动管理");
-            }
+            ensure!(
+                !self.file.parent().unwrap().is_symlink(),
+                "配置目录为符号链接，请手动管理"
+            );
             ensure!(read(&self.file)? == raw, "配置已变更，请重新检测");
-            if !remove {
-                ensure!(
-                    self.edit(&output, &mut owned, false)?.0 == output,
-                    "保护规则校验失败"
-                );
-                if !migration {
-                    crate::config::atomic_write(&self.record, &serde_json::to_vec(&owned)?)?;
-                }
-            }
-            ensure!(read(&self.file)? == raw, "配置已变更，请重新检测");
-            if remove && owned.created && (output.trim().is_empty() || output.trim() == "{}") {
+            if owned.created && (output.trim().is_empty() || output.trim() == "{}") {
                 fs::remove_file(&self.file)?;
             } else {
                 crate::config::atomic_write(&self.file, output.as_bytes())?;
             }
         }
-        if migration && !remove {
-            crate::config::atomic_write(&self.record, &serde_json::to_vec(&owned)?)?;
-        }
-        if remove {
-            fs::remove_file(&self.record)?;
-        }
+        fs::remove_file(&self.record)?;
         Ok(())
     }
 }
 
-// The legacy sandbox selector takes precedence over permission profiles.
-// Convert only plain workspace-write; custom sandbox options have no safe generic mapping.
-fn codex(raw: &str, dir: &str, owned: &mut Owned, remove: bool) -> Result<(String, Coverage)> {
+fn codex(raw: &str, dir: &str, owned: &Owned) -> Result<String> {
     let mut doc = parse(raw)?;
-    let owns_profile = owned.added.iter().any(|v| v == PROFILE);
-    let restoring = owns_profile && (remove || !owned.workspace_profile());
-    if restoring {
+    let mut changed = owned.added.iter().any(|v| v == PROFILE);
+    if changed {
         restore_previous(&mut doc, dir, owned)?;
-        owned.added.retain(|v| v != PROFILE);
-        owned.legacy = false;
-        owned.previous = None;
     }
-    let unchanged = if restoring {
+    for (name, created) in &owned.codex_rules {
+        let Some(table) = doc
+            .get_mut("permissions")
+            .and_then(|p| p.get_mut(name))
+            .and_then(Item::as_table_mut)
+        else {
+            continue;
+        };
+        let Some(files) = table.get_mut("filesystem").and_then(Item::as_table_mut) else {
+            continue;
+        };
+        if files.get(dir).and_then(Item::as_str) == Some("deny") {
+            changed = true;
+            files.remove(dir);
+            if *created && files.is_empty() {
+                table.remove("filesystem");
+            }
+        }
+    }
+    Ok(if changed {
         doc.to_string()
     } else {
         raw.to_owned()
-    };
-    if remove {
-        let mut changed = false;
-        for (name, created) in &owned.codex_rules {
-            let Some(table) = doc
-                .get_mut("permissions")
-                .and_then(|p| p.get_mut(name))
-                .and_then(Item::as_table_mut)
-            else {
-                continue;
-            };
-            let Some(files) = table.get_mut("filesystem").and_then(Item::as_table_mut) else {
-                continue;
-            };
-            if files.get(dir).and_then(Item::as_str) == Some("deny") {
-                changed = true;
-                files.remove(dir);
-                if *created && files.is_empty() {
-                    table.remove("filesystem");
-                }
-            }
-        }
-        return Ok((
-            if changed { doc.to_string() } else { unchanged },
-            Coverage::Unavailable,
-        ));
-    }
-    if doc.get("sandbox_mode").and_then(Item::as_str) == Some("workspace-write")
-        && !doc.contains_key("sandbox_workspace_write")
-        && !doc.contains_key("default_permissions")
-        && doc
-            .get("permissions")
-            .is_none_or(|p| p.as_table().is_some_and(|t| !t.contains_key(PROFILE)))
-    {
-        replace_selector(&mut doc, "sandbox_mode", "default_permissions", PROFILE);
-        if !doc.contains_key("permissions") {
-            let mut table = Table::new();
-            table.set_implicit(true);
-            doc["permissions"] = Item::Table(table);
-        }
-        let mut profile = Table::new();
-        profile["extends"] = value(":workspace");
-        profile["filesystem"] = Item::Table(Table::new());
-        profile["filesystem"][dir] = value("deny");
-        doc["permissions"][PROFILE] = Item::Table(profile);
-        if !owns_profile || restoring {
-            owned.added.push(PROFILE.to_owned());
-        }
-        owned.legacy = true;
-        owned.previous = Some("workspace-write".into());
-        return Ok((doc.to_string(), Coverage::Configured));
-    }
-    let name = doc
-        .get("default_permissions")
-        .and_then(Item::as_str)
-        .unwrap_or("")
-        .to_owned();
-    if doc.contains_key("sandbox_mode")
-        || doc.contains_key("sandbox_workspace_write")
-        || name.is_empty()
-        || name.starts_with(':')
-    {
-        return Ok((unchanged, Coverage::Unavailable));
-    }
-    let Some(profile) = doc
-        .get_mut("permissions")
-        .and_then(|p| p.get_mut(&name))
-        .and_then(Item::as_table_mut)
-    else {
-        return Ok((unchanged, Coverage::Unavailable));
-    };
-    let created = !profile.contains_key("filesystem");
-    if created {
-        profile["filesystem"] = Item::Table(Table::new());
-    }
-    let Some(files) = profile["filesystem"].as_table_mut() else {
-        return Ok((unchanged, Coverage::Unavailable));
-    };
-    if let Some(rule) = files.get(dir) {
-        let state = if rule.as_str() == Some("deny") {
-            Coverage::Configured
-        } else {
-            Coverage::Unavailable
-        };
-        return Ok((unchanged, state));
-    }
-    files[dir] = value("deny");
-    owned.codex_rules.entry(name).or_insert(created);
-    Ok((doc.to_string(), Coverage::Configured))
+    })
 }
 
 fn replace_selector(doc: &mut DocumentMut, from: &str, to: &str, selector: &str) {
@@ -316,6 +164,13 @@ fn restore_previous(doc: &mut DocumentMut, dir: &str, owned: &Owned) -> Result<(
         "旧版权限表格式已改变，已保留原设置"
     );
     let active = doc.get("default_permissions").and_then(Item::as_str) == Some(PROFILE);
+    if let Some(profiles) = doc.get("permissions").and_then(Item::as_table) {
+        ensure!(
+            !profiles.iter().any(|(name, item)| name != PROFILE
+                && item.get("extends").and_then(Item::as_str) == Some(PROFILE)),
+            "其他权限模板仍依赖 oce-protected，已保留原配置"
+        );
+    }
     if let Some(profile) = doc.get("permissions").and_then(|p| p.get(PROFILE)) {
         let files = profile.get("filesystem").and_then(Item::as_table);
         ensure!(
@@ -360,8 +215,7 @@ fn parent(owned: &Owned) -> Result<&str> {
     })
 }
 
-// Record each field separately so a user's pre-existing rules survive uninstall.
-fn settings(agent: Agent, raw: &str, dir: &str, owned: &mut Owned, remove: bool) -> Result<String> {
+fn settings(agent: Agent, raw: &str, dir: &str, owned: &Owned) -> Result<String> {
     let mut doc: Value = if raw.trim().is_empty() {
         json!({})
     } else {
@@ -398,30 +252,23 @@ fn settings(agent: Agent, raw: &str, dir: &str, owned: &mut Owned, remove: bool)
         &[("enableTerminalSandbox", true)]
     };
     for &(key, flag) in old_flags {
-        let id = format!(".{key}");
-        if owned.added.contains(&id) {
-            changed |= merge(&mut doc, key, &json!(flag), "", owned, true)?;
-            owned.added.retain(|v| v != &id);
+        if owned.added.contains(&format!(".{key}")) {
+            changed |= remove_owned(&mut doc, key, &json!(flag), "", owned)?;
         }
     }
     let rules = if agent == Agent::ClaudeCode {
         vec![
             ("permissions.deny", json!(format!("Read(/{dir}/**)"))),
+            ("permissions.deny", json!(format!("Edit(/{dir}/**)"))),
             ("sandbox.filesystem.denyRead", json!(dir)),
         ]
     } else {
         vec![("permissions.deny", json!(format!("read_file({dir})")))]
     };
-    if agent == Agent::ClaudeCode {
-        let edit = json!(format!("Edit(/{dir}/**)"));
-        let token = format!(".permissions.deny={edit}");
-        if owned.added.contains(&token) {
-            changed |= merge(&mut doc, "permissions.deny", &edit, "", owned, true)?;
-            owned.added.retain(|v| v != &token);
-        }
-    }
     for (key, want) in rules {
-        changed |= merge(&mut doc, key, &want, "", owned, remove)?;
+        if owned.added.contains(&format!(".{key}={want}")) {
+            changed |= remove_owned(&mut doc, key, &want, "", owned)?;
+        }
     }
     if changed {
         Ok(serde_json::to_string_pretty(&doc)? + "\n")
@@ -430,13 +277,12 @@ fn settings(agent: Agent, raw: &str, dir: &str, owned: &mut Owned, remove: bool)
     }
 }
 
-fn merge(
+fn remove_owned(
     doc: &mut Value,
     path: &str,
     want: &Value,
     prefix: &str,
-    owned: &mut Owned,
-    remove: bool,
+    owned: &Owned,
 ) -> Result<bool> {
     let map = doc
         .as_object_mut()
@@ -444,52 +290,21 @@ fn merge(
     let (key, rest) = path.split_once('.').unwrap_or((path, ""));
     let id = format!("{prefix}.{key}");
     let mut changed = false;
-    if !map.contains_key(key) {
-        if remove {
-            return Ok(false);
-        }
-        map.insert(
-            key.into(),
-            if !rest.is_empty() {
-                json!({})
-            } else if want.is_string() {
-                json!([])
-            } else {
-                want.clone()
-            },
-        );
-        if !owned.added.contains(&id) {
-            owned.added.push(id.clone());
-        }
-        changed = true;
-    }
-    let item = map.get_mut(key).unwrap();
+    let Some(item) = map.get_mut(key) else {
+        return Ok(false);
+    };
     if !rest.is_empty() {
-        changed |= merge(item, rest, want, &id, owned, remove)?;
+        changed = remove_owned(item, rest, want, &id, owned)?;
     } else if want.is_string() {
         let arr = item
             .as_array_mut()
             .ok_or_else(|| anyhow::anyhow!("拒绝规则不是列表"))?;
-        let token = format!("{id}={want}");
-        if remove {
-            if owned.added.contains(&token)
-                && let Some(i) = arr.iter().position(|v| v == want)
-            {
-                arr.remove(i);
-                changed = true;
-            }
-        } else if !arr.contains(want) {
-            arr.push(want.clone());
-            if !owned.added.contains(&token) {
-                owned.added.push(token);
-            }
+        if let Some(i) = arr.iter().position(|v| v == want) {
+            arr.remove(i);
             changed = true;
         }
-    } else if !remove {
-        ensure!(item == want, "已有 {id} 与保护设置冲突，请先在客户端调整");
     }
-    if remove
-        && owned.added.contains(&id)
+    if owned.added.contains(&id)
         && (item.as_object().is_some_and(|v| v.is_empty())
             || item.as_array().is_some_and(|v| v.is_empty())
             || (want.is_boolean() && item == want))
@@ -507,33 +322,37 @@ mod tests {
 
     #[test]
     fn codex_workspace_roundtrip() -> Result<()> {
-        let raw = "# keep\nsandbox_mode = \"workspace-write\" # workspace\napproval_policy = \"on-request\"\n[projects.'/中文 项目']\ntrust_level='trusted'\n";
-        let mut owned = Owned::default();
-        let (output, coverage) = codex(raw, DIR, &mut owned, false)?;
-        assert_eq!(coverage, Coverage::Configured);
-        let doc = parse(&output)?;
-        assert!(!doc.contains_key("sandbox_mode"));
-        assert_eq!(doc["default_permissions"].as_str(), Some(PROFILE));
-        let profile = &doc["permissions"][PROFILE];
-        assert_eq!(profile["extends"].as_str(), Some(":workspace"));
-        assert_eq!(profile["filesystem"][DIR].as_str(), Some("deny"));
-        assert!(!owned.migration());
-        assert_eq!(codex(&output, DIR, &mut owned, false)?.0, output);
-        let mut loaded: Owned = serde_json::from_slice(&serde_json::to_vec(&owned)?)?;
+        let output = format!(
+            "# keep\ndefault_permissions = \"oce-protected\" # workspace\napproval_policy = \"on-request\"\n[projects.'/中文 项目']\ntrust_level='trusted'\n[permissions.oce-protected]\nextends=':workspace'\n[permissions.oce-protected.filesystem]\n'{DIR}'='deny'\n"
+        );
+        let owned = Owned {
+            added: vec![PROFILE.into()],
+            previous: Some("workspace-write".into()),
+            legacy: true,
+            ..Default::default()
+        };
+        let dependent = format!("{output}\n[permissions.team]\nextends='oce-protected'\n");
+        assert!(codex(&dependent, DIR, &owned).is_err());
+        let registered = format!("{output}\n[mcp_servers.oce]\ncommand='oce'\n");
+        let kept = codex(&registered, DIR, &owned)?;
+        assert_eq!(
+            parse(&kept)?["mcp_servers"]["oce"]["command"].as_str(),
+            Some("oce")
+        );
         let modified = output.replace(":workspace", ":read-only");
-        assert!(codex(&modified, DIR, &mut loaded, true).is_err());
+        assert!(codex(&modified, DIR, &owned).is_err());
         let switched = output.replace(
             "default_permissions = \"oce-protected\"",
             "default_permissions = \":read-only\"",
         );
-        let removed = codex(&switched, DIR, &mut loaded, true)?.0;
+        let removed = codex(&switched, DIR, &owned)?;
         assert_eq!(
             parse(&removed)?["default_permissions"].as_str(),
             Some(":read-only")
         );
         assert!(!removed.contains(PROFILE) && !removed.contains("sandbox_mode"));
         let edited = output.replace("on-request", "never");
-        let restored = codex(&edited, DIR, &mut owned, true)?.0;
+        let restored = codex(&edited, DIR, &owned)?;
         assert_eq!(
             parse(&restored)?["sandbox_mode"].as_str(),
             Some("workspace-write")
@@ -556,25 +375,16 @@ mod tests {
             "[sandbox_workspace_write]\nnetwork_access=true",
             "default_permissions=':workspace'",
         ] {
-            let mut owned = Owned::default();
-            let (out, coverage) = codex(raw, DIR, &mut owned, false)?;
-            assert_eq!(out, raw);
-            assert_eq!(coverage, Coverage::Unavailable);
-            assert!(owned.added.is_empty());
+            assert_eq!(codex(raw, DIR, &Owned::default())?, raw);
         }
         let raw = "default_permissions='team'\n[permissions.team]\nextends=':workspace'\n[permissions.team.filesystem]\n'/other'='read'\n";
+        let output = format!("{raw}'{DIR}' = \"deny\"\n");
         let mut owned = Owned::default();
-        let (output, state) = codex(raw, DIR, &mut owned, false)?;
-        assert_eq!(state, Coverage::Configured);
-        assert!(output.starts_with(raw));
-        assert_eq!(
-            parse(&output)?["permissions"]["team"]["filesystem"][DIR].as_str(),
-            Some("deny")
-        );
-        assert_eq!(codex(&output, DIR, &mut owned, false)?.0, output);
-        assert_eq!(codex(&output, DIR, &mut owned, true)?.0, raw);
+        assert_eq!(codex(&output, DIR, &owned)?, output);
+        owned.codex_rules.insert("team".into(), false);
+        assert_eq!(codex(&output, DIR, &owned)?, raw);
         let overridden = output.replace("\"deny\"", "\"read\"");
-        assert_eq!(codex(&overridden, DIR, &mut owned, true)?.0, overridden);
+        assert_eq!(codex(&overridden, DIR, &owned)?, overridden);
         Ok(())
     }
 
@@ -588,13 +398,13 @@ mod tests {
             let raw = format!(
                 "default_permissions='oce-protected'\n[permissions.team]\nextends=':workspace'\n[permissions.oce-protected]\nextends='{base}'\n[permissions.oce-protected.filesystem]\n'{DIR}'='deny'\n"
             );
-            let mut owned = Owned {
+            let owned = Owned {
                 added: vec![PROFILE.into()],
                 previous: previous.map(str::to_owned),
                 legacy,
                 ..Default::default()
             };
-            let (out, _) = codex(&raw, DIR, &mut owned, false)?;
+            let out = codex(&raw, DIR, &owned)?;
             let doc = parse(&out)?;
             assert!(!out.contains(PROFILE));
             let key = if legacy {
@@ -603,8 +413,8 @@ mod tests {
                 "default_permissions"
             };
             assert_eq!(doc.get(key).and_then(Item::as_str), previous);
-            assert_eq!(out.contains("deny"), previous == Some("team"));
-            assert_eq!(codex(&out, DIR, &mut owned, false)?.0, out);
+            assert!(!out.contains("deny"));
+            assert_eq!(codex(&out, DIR, &owned)?, out);
         }
         Ok(())
     }
@@ -613,24 +423,10 @@ mod tests {
     fn keep_terminal_network_and_approval_choices() -> Result<()> {
         for agent in [Agent::ClaudeCode, Agent::AgyCli] {
             for enabled in [true, false] {
-                let mut owned = Owned::default();
                 let raw = json!({"enableTerminalSandbox":enabled,"sandbox":{"enabled":enabled,"allowUnsandboxedCommands":true,"autoAllowBashIfSandboxed":true,"network":{"allowedDomains":["example.org"]}}});
-                let output = settings(agent, &raw.to_string(), DIR, &mut owned, false)?;
-                let mut value: Value = serde_json::from_str(&output)?;
-                assert_eq!(value["enableTerminalSandbox"], enabled);
-                assert!(value["permissions"]["deny"].is_array());
-                if agent == Agent::ClaudeCode {
-                    value["sandbox"]
-                        .as_object_mut()
-                        .unwrap()
-                        .remove("filesystem");
-                }
-                assert_eq!(value["sandbox"], raw["sandbox"]);
                 assert_eq!(
-                    serde_json::from_str::<Value>(&settings(
-                        agent, &output, DIR, &mut owned, true
-                    )?)?,
-                    raw
+                    settings(agent, &raw.to_string(), DIR, &Owned::default())?,
+                    raw.to_string()
                 );
             }
         }
@@ -638,7 +434,7 @@ mod tests {
     }
     #[test]
     fn retire_only_owned_flags_once() -> Result<()> {
-        let mut owned = Owned {
+        let owned = Owned {
             added: vec![
                 ".sandbox.enabled".into(),
                 ".sandbox.allowUnsandboxedCommands".into(),
@@ -647,18 +443,23 @@ mod tests {
             ..Default::default()
         };
         let raw = r#"{"sandbox":{"enabled":true,"allowUnsandboxedCommands":false,"autoAllowBashIfSandboxed":true}}"#;
-        let out = settings(Agent::ClaudeCode, raw, DIR, &mut owned, false)?;
+        let out = settings(Agent::ClaudeCode, raw, DIR, &owned)?;
         let mut value: Value = serde_json::from_str(&out)?;
         assert!(value["sandbox"].get("enabled").is_none());
         assert!(value["sandbox"].get("allowUnsandboxedCommands").is_none());
         assert_eq!(value["sandbox"]["autoAllowBashIfSandboxed"], true);
         value["sandbox"]["enabled"] = json!(true);
-        let again = settings(Agent::ClaudeCode, &value.to_string(), DIR, &mut owned, true)?;
+        let again = settings(
+            Agent::ClaudeCode,
+            &value.to_string(),
+            DIR,
+            &Owned::default(),
+        )?;
         assert_eq!(
             serde_json::from_str::<Value>(&again)?["sandbox"]["enabled"],
             true
         );
-        let mut agy = Owned {
+        let agy = Owned {
             added: vec![".enableTerminalSandbox".into()],
             ..Default::default()
         };
@@ -666,8 +467,7 @@ mod tests {
             Agent::AgyCli,
             r#"{"enableTerminalSandbox":true}"#,
             DIR,
-            &mut agy,
-            false,
+            &agy,
         )?;
         assert!(
             serde_json::from_str::<Value>(&out)?
@@ -677,27 +477,52 @@ mod tests {
         Ok(())
     }
 
+    fn fixture(agent: Agent, dir: &str) -> (Value, Owned) {
+        let mut owned = Owned::default();
+        let mut data = json!({});
+        let rule = if agent == Agent::ClaudeCode {
+            data["sandbox"] = json!({"filesystem":{"denyRead":[dir]}});
+            owned.added.extend(
+                [
+                    ".sandbox",
+                    ".sandbox.filesystem",
+                    ".sandbox.filesystem.denyRead",
+                ]
+                .map(String::from),
+            );
+            owned
+                .added
+                .push(format!(".sandbox.filesystem.denyRead={}", json!(dir)));
+            format!("Read(/{dir}/**)")
+        } else {
+            format!("read_file({dir})")
+        };
+        owned.added.extend([
+            ".permissions".to_string(),
+            ".permissions.deny".to_string(),
+            format!(".permissions.deny={}", json!(rule)),
+        ]);
+        data["permissions"] = json!({"deny":[rule]});
+        (data, owned)
+    }
+
     #[test]
     fn remove_only_owned_rules_and_preserve_new_settings() -> Result<()> {
         for agent in [Agent::ClaudeCode, Agent::AgyCli] {
-            let mut owned = Owned::default();
-            let original =
-                json!({"sandbox":{"enabled":true},"permissions":{"deny":["existing"]},"other":123});
-            let out = settings(agent, &original.to_string(), DIR, &mut owned, false)?;
-            assert_eq!(settings(agent, &out, DIR, &mut owned, false)?, out);
-            let mut changed: Value = serde_json::from_str(&out)?;
-            changed["permissions"]["deny"]
+            let (mut data, owned) = fixture(agent, DIR);
+            data["permissions"]["deny"]
                 .as_array_mut()
                 .unwrap()
                 .push(json!("later"));
-            let restored = settings(agent, &changed.to_string(), DIR, &mut owned, true)?;
-            let mut expected = original;
-            expected["permissions"]["deny"] = json!(["existing", "later"]);
-            assert_eq!(serde_json::from_str::<Value>(&restored)?, expected);
-            let mut user = Owned::default();
-            assert_eq!(settings(agent, &out, DIR, &mut user, false)?, out);
-            assert!(user.added.is_empty());
-            assert_eq!(settings(agent, &out, DIR, &mut user, true)?, out);
+            data["sandbox"]["enabled"] = json!(true);
+            let raw = data.to_string();
+            assert_eq!(settings(agent, &raw, DIR, &Owned::default())?, raw);
+            let restored = settings(agent, &raw, DIR, &owned)?;
+            assert_eq!(
+                serde_json::from_str::<Value>(&restored)?,
+                json!({"sandbox":{"enabled":true},"permissions":{"deny":["later"]}})
+            );
+            assert_eq!(settings(agent, &restored, DIR, &owned)?, restored);
         }
         Ok(())
     }
@@ -707,31 +532,43 @@ mod tests {
         let root = std::env::temp_dir().join(format!("oce-guard-{}", std::process::id()));
         fs::create_dir(&root)?;
         for agent in agents::ALL {
-            let guard = Guard {
+            let guard = LegacyGuard {
                 agent,
                 dir: root.join("App Data"),
                 record: root.join("App Data/owner.json"),
                 file: root.join("settings"),
             };
-            if agent == Agent::Codex {
-                fs::write(
-                    &guard.file,
-                    "default_permissions='team'\n[permissions.team]\nextends=':workspace'\n",
-                )?;
-            }
-            assert!(guard.status()?.pending);
-            guard.apply(false)?;
-            assert!(!guard.status()?.pending);
-            let expected = read(&guard.file)?;
-            guard.apply(false)?;
-            assert_eq!(expected, read(&guard.file)?);
-            guard.apply(true)?;
+            fs::create_dir_all(&guard.dir)?;
+            let dir = guard.dir.to_str().unwrap();
+            let (raw, mut owned) = if agent == Agent::Codex {
+                let mut owned = Owned::default();
+                owned.codex_rules.insert("team".to_string(), true);
+                (
+                    format!(
+                        "default_permissions='team'\n[permissions.team]\nextends=':workspace'\n[permissions.team.filesystem]\n'{dir}'='deny'\n"
+                    ),
+                    owned,
+                )
+            } else {
+                let (data, mut owned) = fixture(agent, dir);
+                owned.created = true;
+                (data.to_string(), owned)
+            };
+            fs::write(&guard.file, &raw)?;
+            assert!(!guard.can_restore()?);
+            guard.restore()?;
+            assert_eq!(read(&guard.file)?, raw);
+            owned.file = guard.file.clone();
+            fs::write(&guard.record, serde_json::to_vec(&owned)?)?;
+            assert!(guard.can_restore()?);
+            guard.restore()?;
+            assert!(!guard.can_restore()?);
             if agent == Agent::Codex {
                 assert!(!read(&guard.file)?.contains("deny"));
                 fs::remove_file(&guard.file)?;
             }
             assert!(!guard.file.exists() && !guard.record.exists());
-            guard.apply(true)?;
+            guard.restore()?;
         }
         fs::remove_dir(root.join("App Data"))?;
         fs::remove_dir(root)?;
@@ -743,15 +580,22 @@ mod tests {
             r#"{"permissions":{},"permissions":{}}"#,
             r#"{"permissions":{"deny":"invalid"}}"#,
         ] {
-            assert!(settings(Agent::ClaudeCode, raw, DIR, &mut Owned::default(), false).is_err());
+            assert!(
+                settings(
+                    Agent::ClaudeCode,
+                    raw,
+                    DIR,
+                    &fixture(Agent::ClaudeCode, DIR).1
+                )
+                .is_err()
+            );
         }
         assert!(
             settings(
                 Agent::AgyCli,
                 r#"{"permissions":null}"#,
                 DIR,
-                &mut Owned::default(),
-                false
+                &fixture(Agent::AgyCli, DIR).1
             )
             .is_err()
         );

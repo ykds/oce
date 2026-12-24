@@ -130,7 +130,15 @@ fn highlights_without_altering_text() {
 }
 
 pub fn execute_button(ui: &mut Ui) -> bool {
-    let (rect, r) = ui.allocate_exact_size(vec2(104., 31.), Sense::click());
+    let hint = Hotkey::Run.label(ui.ctx()).replace("Enter", "↵");
+    let width = ui
+        .painter()
+        .layout_no_wrap(hint.clone(), FontId::proportional(12.), Color32::WHITE)
+        .size()
+        .x
+        .max(24.)
+        + 14.;
+    let (rect, r) = ui.allocate_exact_size(vec2(66. + width, 31.), Sense::click());
     r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "执行"));
     let p = ui.painter();
     let k = ui
@@ -154,24 +162,17 @@ pub fn execute_button(ui: &mut Ui) -> bool {
         FontId::proportional(14.),
         Color32::WHITE,
     );
-    let key = Rect::from_center_size(rect.right_center() - vec2(25., 0.), vec2(38., 19.));
+    let key = Rect::from_center_size(
+        rect.right_center() - vec2(6. + width / 2., 0.),
+        vec2(width, 19.),
+    );
     p.rect_filled(key, 4., Color32::from_black_alpha(26));
     p.text(
-        key.center() - vec2(8., 0.),
+        key.center(),
         Align2::CENTER_CENTER,
-        "⌘",
+        hint,
         FontId::proportional(12.),
         Color32::WHITE,
-    );
-    let m = key.center() + vec2(8., 0.);
-    let pen = Stroke::new(1.25_f32, Color32::WHITE);
-    p.line(
-        vec![m + vec2(5., -4.), m + vec2(5., 1.), m + vec2(-5., 1.)],
-        pen,
-    );
-    p.line(
-        vec![m + vec2(-2., -2.), m + vec2(-5., 1.), m + vec2(-2., 4.)],
-        pen,
     );
     r.on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text("执行选区或当前语句")

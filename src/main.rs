@@ -1,6 +1,8 @@
 mod auth;
 mod edit;
 mod favorites;
+mod template;
+mod tools;
 
 use auth::Failure;
 mod brand;
@@ -20,6 +22,7 @@ mod quick;
 mod schema;
 mod sessions;
 mod shortcut;
+use shortcut::Command as Hotkey;
 mod sql;
 mod uninstall;
 mod usage;
@@ -117,6 +120,11 @@ fn poll(job: &mut Option<Job>) -> Option<(Result<Grid, Failure>, u128)> {
     Some((result, ms))
 }
 struct Tab {
+    form: Option<template::Form>,
+    record: Option<String>,
+    complete: tools::Complete,
+    export: Option<tools::Export>,
+    exporting: Option<tools::ExportTask>,
     favorite: Option<u64>,
     p: Profile,
     title: String,
@@ -152,6 +160,11 @@ impl Tab {
             title,
             sql,
             table,
+            form: None,
+            record: None,
+            complete: Default::default(),
+            export: None,
+            exporting: None,
             favorite: None,
             source: item,
             job: None,
@@ -214,6 +227,17 @@ impl Tab {
         if self.job.is_some() {
             return;
         }
+        if template::structured(&self.sql) {
+            let mut form = template::Form::default();
+            match form.add(&self.sql) {
+                Ok(()) => self.form = Some(form),
+                Err(e) => {
+                    self.error = e.to_string();
+                    self.status = "模板无效".into();
+                }
+            }
+            return;
+        }
         let (a, b) = self.selection;
         let q = if a != b {
             self.sql
@@ -229,6 +253,7 @@ impl Tab {
         if q.trim().is_empty() {
             return;
         }
+        self.record = Some(q.clone());
         if paging::automatic(&self.p, &q) {
             self.page = Some(paging::Page::new(q, self.table.clone()));
             self.load_page(rt, c, 0);
@@ -257,6 +282,7 @@ impl Tab {
     }
 }
 struct App {
+    activity: favorites::activity::Activity,
     favorites: favorites::Library,
     brand: brand::Brand,
     menu: Option<menu::Menu>,
@@ -284,7 +310,6 @@ struct App {
     serial: u64,
 
     delete: bool,
-    clear_legacy: bool,
     locked: bool,
     #[cfg(feature = "mirror")]
     mirror: mirror::Bridge,
@@ -319,7 +344,7 @@ fn field(ui: &mut Ui, width: f32, name: &str, v: &mut String, secret: bool) -> R
         let r = ui
             .add(
                 input(v, width, secret)
-                    .id_salt(name)
+                    .id_salt(if secret { "密码" } else { name })
                     .hint_text(if name == "数据库" {
                         "选填，留空列出所有库"
                     } else {
@@ -466,6 +491,7 @@ impl App {
             .map(|x| x.to_string())
             .unwrap_or_default();
         Self {
+            activity: favorites::activity::Activity::load(),
             favorites: favorites::Library::load(),
             brand: brand::Brand::new(c),
             menu: None,
@@ -498,23 +524,16 @@ impl App {
             serial: 0,
 
             delete: false,
-            clear_legacy: false,
             #[cfg(feature = "mirror")]
             mirror: Default::default(),
         }
     }
-    fn edit(&mut self, mut p: Profile) {
+    fn edit(&mut self, p: Profile) {
         self.notice.clear();
         self.password_only = false;
         self.saving = false;
         self.delete = false;
-        self.clear_legacy = false;
         self.test = None;
-        if p.password.is_empty() && p.remember {
-            if let Err(err) = p.unlock() {
-                self.notice = err.to_string()
-            }
-        }
         self.nodes = nodes::NodeForm::new(&p);
         self.draft = Some(p)
     }
@@ -619,7 +638,6 @@ impl App {
                                     self.notice.clear();
                                     self.test = None;
                                     self.delete = false;
-                                    self.clear_legacy = false;
                                 }
                             }
                             ui.add_space(3.);
@@ -653,7 +671,12 @@ impl App {
                                     ui.horizontal_top(|ui| {
                                         let w = if p.engine == MongoDB { 148. } else { 228. };
                                         field(ui, w, "用户名", &mut p.user, false);
-                                        field(ui, w, "密码", &mut p.password, true);
+                                        let label = if p.has_saved_password() {
+                                            "密码（留空沿用）"
+                                        } else {
+                                            "密码"
+                                        };
+                                        field(ui, w, label, &mut p.password, true);
                                         if p.engine == MongoDB {
                                             field(ui, w, "认证库", &mut p.auth, false);
                                         }
@@ -669,28 +692,6 @@ impl App {
                     });
                 }
                 ui.separator();
-                if self.clear_legacy {
-                    ui.strong("清除旧版 OCE 在钥匙串中保存的所有密码？");
-                    ui.label("此操作无法撤销，不影响新版的本地密码。macOS 可能要求授权。");
-                    ui.horizontal(|ui| {
-                        if ui.button("取消").clicked() {
-                            self.clear_legacy = false;
-                        }
-                        if ui
-                            .button(
-                                RichText::new("清除旧版密码").color(ui.visuals().error_fg_color),
-                            )
-                            .clicked()
-                        {
-                            self.notice = match config::clear_legacy_keychain() {
-                                Ok(()) => "旧版钥匙串密码已清理".into(),
-                                Err(e) => format!("清理失败。{e}"),
-                            };
-                            self.clear_legacy = false;
-                        }
-                    });
-                    return;
-                }
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.;
                     ui.spacing_mut().button_padding.x = 8.;
@@ -698,15 +699,22 @@ impl App {
                         .add_enabled(!self.saving, Button::new("测试连接"))
                         .clicked()
                     {
-                        self.notice = "测试中…".into();
-                        self.test = Some(start(
-                            &self.rt,
-                            c,
-                            p.clone(),
-                            db::catalog(&p),
-                            String::new(),
-                            db::Request::Catalog,
-                        ))
+                        let mut candidate = p.clone();
+                        match candidate.resolve_password(&self.list) {
+                            Err(e) => self.notice = e.to_string(),
+                            Ok(()) => {
+                                self.notice = "测试中…".into();
+                                let query = db::catalog(&candidate);
+                                self.test = Some(start(
+                                    &self.rt,
+                                    c,
+                                    candidate,
+                                    query,
+                                    String::new(),
+                                    db::Request::Catalog,
+                                ));
+                            }
+                        }
                     }
                     if !self.saving
                         && self.list.iter().any(|x| x.id == p.id)
@@ -730,21 +738,13 @@ impl App {
                             self.delete = true
                         }
                     }
-                    if !self.saving
-                        && self.list.iter().any(|x| x.id == p.id)
-                        && ui.button("清理旧版密码…").clicked()
-                    {
-                        self.clear_legacy = true;
-                        self.test = None;
-                        self.delete = false;
-                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .add_enabled_ui(!self.saving, |ui| primary(ui, "保存并连接"))
                             .inner
                             .clicked()
                         {
-                            self.verify_save(c, &p)
+                            self.verify_save(c, &mut p)
                         }
                         if ui
                             .add_enabled(
@@ -774,6 +774,18 @@ impl App {
             self.test = None
         }
     }
+    fn connection_panel(&mut self, c: &Context) {
+        SidePanel::left("connections")
+            .default_width(278.)
+            .width_range(246.0..=380.)
+            .frame(
+                Frame::side_top_panel(&c.style())
+                    .inner_margin(14)
+                    .fill(brand::canvas(c.style().visuals.dark_mode)),
+            )
+            .show(c, |ui| self.side(ui));
+    }
+
     fn side(&mut self, ui: &mut Ui) {
         let c = ui.ctx().clone();
         TopBottomPanel::bottom("sidebar-actions")
@@ -1024,6 +1036,7 @@ impl App {
                                     tab.source = Some(item.clone());
                                     tab.sql = db::describe(&p, s, t);
                                     tab.run(&self.rt, &c);
+                                    tab.record = None;
                                     ui.close_menu();
                                 }
                             });
@@ -1045,6 +1058,15 @@ impl App {
     }
     fn close_tabs(&mut self, action: workspace::CloseTabs) {
         use workspace::CloseTabs;
+        self.activity
+            .close_many(self.tabs.iter().enumerate().filter_map(|(i, t)| {
+                let closing = match action {
+                    CloseTabs::One(j) => i == j,
+                    CloseTabs::Others(j) => i != j,
+                    CloseTabs::All => true,
+                };
+                closing.then_some(t)
+            }));
         match action {
             CloseTabs::One(i) => {
                 self.tabs.remove(i);
@@ -1100,6 +1122,7 @@ impl App {
                     if primary(ui, "新建查询").clicked() {
                         self.open(p.clone(), None)
                     }
+                    self.activity.history_button(ui);
                     return;
                 }
                 let count = self.sessions.open[&p.id].objects.len();
@@ -1136,6 +1159,10 @@ impl App {
                     if !self.locked {
                         self.edit(kind.new_profile())
                     }
+                }
+                if self.activity.has_history() {
+                    ui.add_space(8.);
+                    self.activity.history_button(ui);
                 }
             });
             return;
@@ -1176,17 +1203,19 @@ impl App {
         }
         let t = &mut self.tabs[self.idx];
         let mut formatted = false;
-        let execute = !self.favorites.visible()
+        let execute = self.activity.open.is_none()
+            && t.form.is_none()
+            && t.export.is_none()
+            && !self.favorites.visible()
             && self.draft.is_none()
             && !t.edit.blocking()
             && self.closing.is_none()
             && self.uninstall.is_none()
-            && self
-                .menu
-                .as_ref()
-                .is_none_or(|m| m.integration.is_none() && m.permissions.is_none())
+            && self.menu.as_ref().is_none_or(|m| {
+                m.integration.is_none() && m.permissions.is_none() && !m.recorder.open
+            })
             && self.exit == exit::Exit::Idle
-            && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
+            && Hotkey::Run.consume(&c);
         ui.add_space(-ui.spacing().item_spacing.y);
         let surface = workspace::surface(ui);
         // egui paints a full-width resize stroke even with the separator disabled.
@@ -1208,7 +1237,7 @@ impl App {
                     ui.set_height(31.);
                     ui.add(self.brand.logo(t.p.engine, 18.));
                     let mongo = t.p.engine == MongoDB;
-                    let room = (ui.available_width() - if mongo { 265. } else { 197. }).max(55.);
+                    let room = (ui.available_width() - if mongo { 322. } else { 254. }).max(55.);
                     workspace::connection_path(ui, &t.p, room);
                     if mongo && t.source.is_some() {
                         workspace::collection_badge(ui, &t.table);
@@ -1238,7 +1267,9 @@ impl App {
                         if t.p.engine != MongoDB
                             && ui
                                 .add_enabled(
-                                    t.job.is_none() && !t.sql.trim().is_empty(),
+                                    t.job.is_none()
+                                        && !t.sql.trim().is_empty()
+                                        && !template::structured(&t.sql),
                                     Button::new("格式化"),
                                 )
                                 .on_hover_text("格式化当前标签的 SQL，不执行查询")
@@ -1251,6 +1282,7 @@ impl App {
                                 formatted = true;
                             }
                         }
+                        self.activity.history_button(ui);
                     });
                 });
                 ui.separator();
@@ -1264,6 +1296,9 @@ impl App {
                         ui.indent(("source", t.id), |ui| {
                             ui.add_space(4.);
                             let highlight = ui.painter().add(Shape::Noop);
+                            if t.p.engine != MongoDB {
+                                t.complete.keys(ui);
+                            }
                             let mut output = TextEdit::multiline(&mut t.sql)
                                 .id_salt(t.id)
                                 .code_editor()
@@ -1273,6 +1308,16 @@ impl App {
                                 .min_size(vec2(0., editor_height))
                                 .layouter(&mut editor::highlight)
                                 .show(ui);
+                            if t.p.engine != MongoDB {
+                                let objects = self
+                                    .sessions
+                                    .open
+                                    .get(&t.p.id)
+                                    .filter(|s| s.profile.db == t.p.db)
+                                    .map_or(&[][..], |s| s.objects.as_slice());
+                                t.complete
+                                    .show(ui, &mut output, &mut t.sql, objects, &t.grid.cols);
+                            }
                             let active_row = output
                                 .cursor_range
                                 .filter(|_| output.response.has_focus())
@@ -1372,11 +1417,12 @@ impl App {
                     ui.colored_label(ui.visuals().warn_fg_color, "已截断");
                 };
                 t.pager(ui, &self.rt);
-                if !t.grid.cols.is_empty()
+                if (!t.grid.cols.is_empty() || t.exporting.is_some())
                     && ui
                         .with_layout(Layout::right_to_left(Align::Center), |ui| {
                             t.edit_buttons(ui, &self.rt);
-                            ui.add_enabled(!t.grid.rows.is_empty(), Button::new("复制全部"))
+                            t.export_button(ui);
+                            ui.add_enabled(!t.grid.rows.is_empty(), Button::new("复制本页"))
                                 .clicked()
                         })
                         .inner
@@ -1408,11 +1454,15 @@ impl App {
                         workspace::empty(
                             ui,
                             "等待查询",
-                            if t.p.engine == MongoDB {
-                                "填写筛选条件或聚合管道，按 ⌘ Enter 执行"
-                            } else {
-                                "选中语句或将光标置于语句中，按 ⌘ Enter 执行"
-                            },
+                            &format!(
+                                "{}，按 {} 执行",
+                                if t.p.engine == MongoDB {
+                                    "填写筛选条件或聚合管道"
+                                } else {
+                                    "选中语句或将光标置于语句中"
+                                },
+                                Hotkey::Run.label(&c)
+                            ),
                         );
                     } else if t.status.ends_with(" ms") {
                         workspace::empty(ui, "执行成功", "本次操作没有返回结果集");
@@ -1440,6 +1490,13 @@ impl eframe::App for App {
     fn update(&mut self, c: &Context, _: &mut eframe::Frame) {
         #[cfg(feature = "mirror")]
         c.request_repaint_after(Duration::from_millis(20));
+        if let Some(menu) = &mut self.menu
+            && menu.recorder.recording()
+        {
+            menu.recorder.listen(c);
+        } else {
+            shortcut::map_cancel(c);
+        }
         self.exit.handle_request(c);
         self.menu_events(c);
         self.poll_catalogs();
@@ -1447,6 +1504,9 @@ impl eframe::App for App {
             t.poll_result();
         }
         self.quick_windows(c);
+        if let Some(t) = self.quick.query.as_mut() {
+            self.activity.collect(t);
+        }
         #[cfg(feature = "mirror")]
         if self.mirror.embed_quick {
             return;
@@ -1454,16 +1514,14 @@ impl eframe::App for App {
         if self.menu.as_ref().is_some_and(|m| m.hidden) && self.exit == exit::Exit::Idle {
             return;
         }
-        self.favorite_keys(c);
-        SidePanel::left("connections")
-            .default_width(278.)
-            .width_range(246.0..=380.)
-            .frame(
-                Frame::side_top_panel(&c.style())
-                    .inner_margin(14)
-                    .fill(brand::canvas(c.style().visuals.dark_mode)),
-            )
-            .show(c, |ui| self.side(ui));
+        if self
+            .tabs
+            .get(self.idx)
+            .is_none_or(|t| t.form.is_none() && t.export.is_none())
+        {
+            self.favorite_keys(c);
+        }
+        self.connection_panel(c);
         CentralPanel::default()
             .frame(
                 Frame::central_panel(&c.style())
@@ -1471,6 +1529,9 @@ impl eframe::App for App {
                     .fill(brand::canvas(c.style().visuals.dark_mode)),
             )
             .show(c, |ui| self.center(ui));
+        for t in &mut self.tabs {
+            self.activity.collect(t);
+        }
         menu::fade_light(c);
         let screen = c.screen_rect();
         let pixel = 1. / c.pixels_per_point();
@@ -1486,6 +1547,10 @@ impl eframe::App for App {
             self.exit_dialog(c);
             return;
         }
+        if let Some(menu) = &mut self.menu {
+            menu.recorder.dialog(c);
+        }
+        self.activity_dialog(c);
         self.favorite_dialog(c);
         self.dialog(c);
         self.confirm_close(c);
@@ -1511,6 +1576,8 @@ impl eframe::App for App {
         }
         if let Some(t) = self.tabs.get_mut(self.idx) {
             t.edit_dialog(c, &self.rt);
+            t.export_dialog(c, &self.rt);
+            t.parameters(c, &self.rt);
         }
     }
 }
@@ -1591,4 +1658,113 @@ fn opening_a_table_only_prepares_the_query() {
         assert_eq!(t.table, "devices");
         assert!(paging::automatic(&t.p, &t.sql));
     }
+}
+
+#[test]
+fn editing_saved_connection_does_not_unlock_password() {
+    let ctx = Context::default();
+    let mut app = App::new(&ctx);
+    let mut p = Postgres.new_profile();
+    p.needs_password = true;
+    p.encrypted = Some(
+        serde_json::from_value(serde_json::json!({
+            "nonce": vec![0u8; 12], "ciphertext": []
+        }))
+        .unwrap(),
+    );
+    app.list = vec![p.clone()];
+    app.edit(p);
+    let _ = ctx.run(RawInput::default(), |c| app.dialog(c));
+    let frame = ctx.run(RawInput::default(), |c| app.dialog(c));
+    assert!(frame.shapes.iter().any(|s| {
+        matches!(&s.shape, Shape::Text(t) if t.galley.text() == "密码（留空沿用）")
+    }));
+    assert!(app.notice.is_empty());
+    assert!(app.draft.as_ref().unwrap().password.is_empty());
+}
+
+#[test]
+fn saved_connection_dialog_only_offers_connection_actions() {
+    let ctx = Context::default();
+    let mut app = App::new(&ctx);
+    let mut p = Postgres.new_profile();
+    p.remember = false;
+    app.list = vec![p.clone()];
+    app.edit(p);
+    let render = |app: &mut App| {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 600.))),
+                ..Default::default()
+            },
+            |c| app.dialog(c),
+        )
+    };
+    render(&mut app);
+    let frame = render(&mut app);
+    let labels: Vec<_> = frame
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        })
+        .collect();
+    for label in ["测试连接", "删除", "仅保存", "保存并连接"] {
+        assert!(labels.contains(&label), "{label}");
+    }
+    assert!(!labels.iter().any(|label| label.contains("旧版密码")));
+}
+
+#[test]
+fn sidebar_width_changes_only_on_drag() {
+    let ctx = Context::default();
+    let mut app = App::new(&ctx);
+    let mut p = ClickHouse.new_profile();
+    p.db = "default".into();
+    app.list = vec![p.clone()];
+    let render = |app: &mut App, events: Vec<Event>| {
+        let mut width = 0.;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1220., 790.))),
+                events,
+                ..Default::default()
+            },
+            |c| {
+                app.connection_panel(c);
+                width = c.available_rect().left();
+            },
+        );
+        width
+    };
+    let button = |x, pressed| Event::PointerButton {
+        pos: pos2(x, 100.),
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    assert_eq!(render(&mut app, vec![]), 278.);
+    app.accept_verified(p.clone(), Grid::default());
+    for _ in 0..12 {
+        assert_eq!(render(&mut app, vec![]), 278.);
+    }
+    render(
+        &mut app,
+        vec![Event::PointerMoved(pos2(278., 100.)), button(278., true)],
+    );
+    render(&mut app, vec![Event::PointerMoved(pos2(320., 100.))]);
+    assert_eq!(render(&mut app, vec![button(320., false)]), 320.);
+    let mut catalog = Grid::default();
+    catalog.rows = vec![vec![Some("long_database_name".repeat(8))]; 50];
+    app.accept_catalog(p.clone(), true, catalog, true);
+    assert_eq!(render(&mut app, vec![]), 320.);
+    render(
+        &mut app,
+        vec![Event::PointerMoved(pos2(320., 100.)), button(320., true)],
+    );
+    render(&mut app, vec![Event::PointerMoved(pos2(246., 100.))]);
+    assert_eq!(render(&mut app, vec![button(246., false)]), 246.);
+    app.disconnect(&p.id);
+    assert_eq!(render(&mut app, vec![]), 246.);
 }
