@@ -25,6 +25,7 @@ mod paging;
 mod quick;
 mod schema;
 mod sessions;
+mod settings;
 mod shortcut;
 use shortcut::Command as Hotkey;
 mod sql;
@@ -129,6 +130,7 @@ fn poll(job: &mut Option<Job>) -> Option<(Result<Grid, Failure>, u128)> {
     Some((result, ms))
 }
 struct Tab {
+    settings: Option<settings::Panel>,
     form: Option<template::Form>,
     record: Option<String>,
     complete: tools::Complete,
@@ -169,6 +171,7 @@ impl Tab {
             title,
             sql,
             table,
+            settings: None,
             form: None,
             record: None,
             complete: Default::default(),
@@ -220,6 +223,9 @@ impl Tab {
                             format!("{} 行", g.rows.len())
                         }
                     );
+                    if let Some(panel) = &mut self.settings {
+                        panel.prepare(self.p.engine, &mut g);
+                    }
                     self.widths = workspace::column_widths(&g);
                     self.resized = false;
                     self.numeric = workspace::numeric_columns(&g);
@@ -796,7 +802,7 @@ impl App {
         }
     }
     fn connection_panel(&mut self, c: &Context) {
-        SidePanel::left("connections")
+        let selected_online = SidePanel::left("connections")
             .default_width(278.)
             .width_range(246.0..=380.)
             .frame(
@@ -804,11 +810,12 @@ impl App {
                     .inner_margin(14)
                     .fill(brand::canvas(c.style().visuals.dark_mode)),
             )
-            .show(c, |ui| self.side(ui));
-        self.catalog_drawer(c);
+            .show(c, |ui| self.side(ui))
+            .inner;
+        self.catalog_drawer(c, selected_online);
     }
 
-    fn side(&mut self, ui: &mut Ui) {
+    fn side(&mut self, ui: &mut Ui) -> bool {
         TopBottomPanel::bottom("sidebar-actions")
             .show_separator_line(false)
             .frame(Frame::NONE)
@@ -845,13 +852,14 @@ impl App {
                 .size(12.)
                 .color(brand::muted(ui)),
         );
-        self.connections(ui);
+        let selected_online = self.connections(ui);
         ui.add_space(8.);
         ui.separator();
         self.favorite_sidebar(ui);
         if !self.warning.is_empty() {
             ui.colored_label(ui.visuals().error_fg_color, &self.warning);
         }
+        selected_online
     }
     fn close_tabs(&mut self, action: workspace::CloseTabs) {
         use workspace::CloseTabs;
@@ -999,6 +1007,10 @@ impl App {
             self.follow_tab(&c);
         }
         let t = &mut self.tabs[self.idx];
+        if t.settings.is_some() {
+            ui.push_id(t.id, |ui| t.settings_ui(ui, &self.rt));
+            return;
+        }
         let mut formatted = false;
         let execute = self.activity.open.is_none()
             && t.form.is_none()
@@ -1641,6 +1653,28 @@ fn catalog_drawer_tracks_connection_and_preserves_workspace_width() {
     render(&mut app, click(pos2(450., 180.)));
     assert!(!app.catalog_open);
     assert_eq!(app.filter, "retained");
+    // Two online connections can share a database name. Select the inactive
+    // row, then click it again while the drawer is already open.
+    let mut other = Postgres.new_profile();
+    other.name = "vpp-test".into();
+    other.db = p.db.clone();
+    app.list.push(other.clone());
+    app.accept_catalog(other.clone(), false, Grid::default(), false);
+    render(&mut app, vec![]);
+    let row = render(&mut app, vec![])["vpp-test"];
+    assert!(row.x < 278.);
+    for _ in 0..2 {
+        render(&mut app, click(row));
+        assert_eq!(app.active.as_ref().unwrap().id, other.id);
+        assert!(
+            app.catalog_open,
+            "row click immediately dismissed the catalog"
+        );
+        assert!(render(&mut app, vec![]).contains_key("收起"));
+    }
+    render(&mut app, click(pos2(450., 180.)));
+    assert!(!app.catalog_open);
+    app.disconnect(&other.id);
     app.disconnect(&p.id);
     assert!(!render(&mut app, vec![]).contains_key("对象浏览器"));
 }

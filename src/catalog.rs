@@ -2,7 +2,7 @@ use super::*;
 
 impl App {
     // A separate layer keeps editor geometry, result columns and scroll offsets stable.
-    pub(super) fn catalog_drawer(&mut self, c: &Context) {
+    pub(super) fn catalog_drawer(&mut self, c: &Context, selected_online: bool) {
         let Some(p) = self
             .active
             .as_ref()
@@ -10,6 +10,9 @@ impl App {
         else {
             return;
         };
+        if selected_online {
+            self.catalog_open = true;
+        }
         if !self.catalog_open {
             Area::new(Id::new("catalog-toggle"))
                 .order(Order::Middle)
@@ -63,7 +66,8 @@ impl App {
                     self.catalog_contents(ui, p);
                 });
             });
-        if drawer.response.clicked_elsewhere() {
+        // A click on an online connection belongs to the drawer even though the row is outside it.
+        if !selected_online && drawer.response.clicked_elsewhere() {
             self.catalog_open = false;
             c.request_repaint();
         }
@@ -259,13 +263,13 @@ impl App {
                         .on_hover_text(if browsing {
                             "双击切换数据库"
                         } else if p.engine == MongoDB {
-                            "双击打开"
+                            "双击打开 · 右键查看集合设置"
                         } else {
                             "双击打开 · 右键查看结构"
                         });
-                    if !browsing && p.engine != MongoDB {
+                    if !browsing {
                         response.context_menu(|ui| {
-                            if ui.button("查看字段").clicked() {
+                            if p.engine != MongoDB && ui.button("查看字段").clicked() {
                                 self.open(p.clone(), None);
                                 let tab = &mut self.tabs[self.idx];
                                 tab.title = format!("{t} · 结构");
@@ -273,6 +277,15 @@ impl App {
                                 tab.sql = db::describe(&p, s, t);
                                 tab.run(&self.rt, &c);
                                 tab.record = None;
+                                ui.close_menu();
+                            }
+                            let label = if p.engine == MongoDB {
+                                "集合设置"
+                            } else {
+                                "表设置"
+                            };
+                            if ui.button(format!("查看{label}")).clicked() {
+                                self.open_settings(&c, &p, item.clone(), label);
                                 ui.close_menu();
                             }
                         });
