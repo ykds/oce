@@ -79,7 +79,49 @@ pub fn picker(ui: &mut Ui, remember: &mut bool) {
     });
 }
 impl App {
+    pub(super) fn clear_profile_notice(&mut self) {
+        self.notice.clear();
+        #[cfg(target_os = "macos")]
+        {
+            self.offer_keychain = false;
+        }
+    }
+    pub(super) fn profile_error(&mut self, error: anyhow::Error) {
+        #[cfg(target_os = "macos")]
+        {
+            self.offer_keychain = error.is::<local_password::KeychainUnavailable>();
+        }
+        self.notice = error.to_string();
+    }
+    pub(super) fn profile_notice(&mut self, ui: &mut Ui) {
+        #[cfg(target_os = "macos")]
+        if self.offer_keychain {
+            ui.horizontal(|ui| {
+                if ui
+                    .button("授权钥匙串")
+                    .on_hover_text("请求 macOS 允许读取已有主密钥。不会自动保存或连接。")
+                    .clicked()
+                {
+                    match local_password::authorize_edit() {
+                        Ok(()) => {
+                            self.offer_keychain = false;
+                            self.notice = "已授权，请重新测试或保存连接。".into();
+                        }
+                        Err(_) => {
+                            self.notice = "未获得钥匙串访问权限。修改仍在表单中，可重试。".into()
+                        }
+                    }
+                }
+                ui.label(&self.notice);
+            });
+            return;
+        }
+        ScrollArea::vertical().max_height(42.).show(ui, |ui| {
+            ui.label(&self.notice);
+        });
+    }
     pub fn prompt(&mut self, mut p: Profile, login: Login, message: &str) {
+        self.clear_profile_notice();
         p.password = String::new();
         self.login = Some(login);
         self.focus_password = true;
@@ -92,6 +134,8 @@ impl App {
         if self.saving {
             return;
         }
+        self.test = None;
+        self.clear_profile_notice();
         if let Err(e) = p.validate() {
             self.notice = e.to_string();
             return;
@@ -99,7 +143,7 @@ impl App {
         if self.login.is_none()
             && let Err(e) = p.resolve_password(&self.list)
         {
-            self.notice = e.to_string();
+            self.profile_error(e);
             return;
         }
         self.notice = "正在验证连接…".into();
@@ -186,7 +230,7 @@ impl App {
                     }
                 });
                 if !self.notice.is_empty() {
-                    ui.label(&self.notice);
+                    self.profile_notice(ui);
                 }
                 ui.separator();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

@@ -264,8 +264,26 @@ pub(crate) struct KeychainUnavailable;
 #[cfg(target_os = "macos")]
 impl std::fmt::Display for KeychainUnavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("无法静默读取钥匙串，已保留原密码。可返回连接列表临时登录。")
+        f.write_str("需要访问钥匙串才能使用或保存密码，原配置未更改。")
     }
+}
+
+// Only an explicit click in the editor may request interactive access.
+// Never create a replacement key when an index is missing or unreadable.
+#[cfg(target_os = "macos")]
+fn authorize_existing(dir: &Path, session: &mut impl Store) -> Result<()> {
+    let Some(Source::Keychain(id)) = source(dir)? else {
+        anyhow::bail!("未找到钥匙串索引，原配置未更改。");
+    };
+    session.read(&id)?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub fn authorize_edit() -> Result<()> {
+    SESSION.with_borrow_mut(|session| {
+        authorize_existing(crate::config::file().parent().unwrap(), session)
+    })
 }
 
 // Only ordinary password operations are silent. Explicit migration and
@@ -475,6 +493,50 @@ mod tests {
         assert_eq!(before, serde_json::to_vec(&app.list)?);
         assert_eq!(marker, fs::read(dir.join(KEY_FILE))?);
         fs::remove_file(dir.join(KEY_FILE))?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn edit_authorization_preserves_draft_and_reuses_existing_key() -> Result<()> {
+        use eframe::egui::*;
+        let mut p = Postgres.new_profile();
+        let dir = std::env::temp_dir().join(format!("oce-edit-key-{}", p.id));
+        fs::create_dir(&dir)?;
+        let mut store = MockStore::default();
+        load(&dir, true, &mut store)?;
+        let original = fs::read(dir.join(KEY_FILE))?;
+        store.fail_read = true;
+        let mut session = Session::new(store);
+        let error = load(&dir, false, &mut session).err().unwrap();
+        let c = Context::default();
+        let mut app = crate::App::new(&c);
+        app.list = vec![p.clone()];
+        p.name = "edited".into();
+        p.password = "fixture".into();
+        app.edit(p);
+        app.profile_error(error);
+        let _ = c.run(RawInput::default(), |c| app.dialog(c));
+        let frame = c.run(RawInput::default(), |c| app.dialog(c));
+        assert!(
+            frame
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "授权钥匙串"))
+        );
+        assert!(authorize_existing(&dir, &mut session).is_err());
+        assert!(session.cached.is_none());
+        assert_eq!(app.draft.as_ref().unwrap().name, "edited");
+        assert_eq!(app.draft.as_ref().unwrap().password, "fixture");
+        session.store.fail_read = false;
+        authorize_existing(&dir, &mut session)?;
+        session.store.fail_read = true;
+        load(&dir, false, &mut session)?;
+        assert_eq!(original, fs::read(dir.join(KEY_FILE))?);
+        fs::remove_file(dir.join(KEY_FILE))?;
+        assert!(authorize_existing(&dir, &mut session).is_err());
+        assert!(!dir.join(KEY_FILE).exists());
         fs::remove_dir(dir)?;
         Ok(())
     }
