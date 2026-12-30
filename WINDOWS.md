@@ -1,6 +1,6 @@
 # OCE · Windows x64 构建与验收
 
-默认版和 mirror 版已在 macOS 上通过 Windows x64 MSVC 目标的 Cargo 交叉检查。Windows 原生编译链接、测试、打包和桌面交互仍待验收。Windows 分支已同步主线 v0.1.3 的共享功能。默认版与 macOS 版共用工作台、数据库驱动、编辑器、分页、结果编辑、收藏和 MCP 授权逻辑。
+默认版和 mirror 版已在 macOS 上通过 Windows x64 MSVC 目标的 Cargo 交叉检查。Windows 原生编译链接、测试、打包和桌面交互仍待验收。Windows 分支已同步主线 v0.1.4 的共享功能。默认版与 macOS 版共用工作台、数据库驱动、编辑器、分页、结果编辑、收藏和 MCP 授权逻辑。
 
 ## 生成可执行文件
 
