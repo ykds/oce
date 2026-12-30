@@ -20,6 +20,11 @@ select_identity() {
     fi
 }
 
+verify_local() {
+    /usr/bin/codesign --verify --strict -R='identifier "local.oce.database"' "$1" || return 1
+    /usr/bin/codesign -dv "$1" 2>&1 | grep -Fx 'Signature=adhoc' >/dev/null
+}
+
 verify_oce() {
     local requirement='identifier "local.oce.database" and anchor apple generic and ((certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists) or (certificate 1[field.1.2.840.113635.100.6.2.1] exists and certificate leaf[field.1.2.840.113635.100.6.1.12] exists))'
     /usr/bin/codesign --verify --strict -R="$requirement" "$1" || return 1

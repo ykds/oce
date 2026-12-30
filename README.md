@@ -240,6 +240,6 @@ bash packaging/build.sh
 open dist/OCE.app
 ```
 
-打包需要 Apple 签名身份。未配置时可用 `cargo run --locked` 调试。
+本机打包默认使用 ad-hoc 临时签名，无需 Apple 签名证书。
 
 [使用指南](docs/guide.md) · [MCP 参考](docs/mcp.md) · [构建与验收](docs/build.md) · [图标来源](docs/build.md#图标)

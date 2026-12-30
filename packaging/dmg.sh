@@ -4,7 +4,9 @@ cd "$(dirname "$0")/.."
 source packaging/signing.sh
 app="$PWD/dist/OCE.app"
 icon="$app/Contents/Resources/OCE.icns"
-verify_oce "$app"
+verify=verify_oce
+if verify_local "$app" 2>/dev/null; then verify=verify_local; fi
+"$verify" "$app"
 test -s "$icon"
 
 work=$(mktemp -d "$PWD/dist/.dmg.XXXXXXXX")
@@ -36,7 +38,7 @@ mounted=true
 GetFileInfo -a "$mount" | grep -q C
 cmp "$icon" "$mount/.VolumeIcon.icns"
 cmp "$app/Contents/MacOS/oce" "$mount/OCE.app/Contents/MacOS/oce"
-verify_oce "$mount/OCE.app"
+"$verify" "$mount/OCE.app"
 test "$(readlink "$mount/Applications")" = /Applications
 hdiutil detach "$mount"
 mounted=false
@@ -52,4 +54,10 @@ function run(args) {
 JS
 GetFileInfo -a "$image" | grep -q C
 xattr -p com.apple.ResourceFork "$image" >/dev/null
+# Preserve an existing architecture-specific hard link without creating a second image.
+alias_path="dist/OCE-macOS-$(lipo -archs "$app/Contents/MacOS/oce").dmg"
+if [[ "$alias_path" -ef dist/OCE.dmg ]]; then
+    ln "$image" "$work/alias.dmg"
+    mv "$work/alias.dmg" "$alias_path"
+fi
 mv "$image" dist/OCE.dmg

@@ -32,10 +32,17 @@ if verify_oce "$work/test" 2>/dev/null; then
     echo "临时签名不应通过正式打包校验" >&2
     exit 1
 fi
+verify_local "$work/test"
+cp /usr/bin/true "$work/other"
+codesign --force --sign - --identifier local.other "$work/other"
+if verify_local "$work/other" 2>/dev/null; then
+    echo "不应接受其他应用的临时签名" >&2
+    exit 1
+fi
 verify_update "$work/test" /usr/bin/true
 verify_update /usr/bin/true /usr/bin/true
 if verify_update /usr/bin/true /usr/bin/false 2>/dev/null; then
     echo "不应接受签名要求不同的更新" >&2
     exit 1
 fi
-echo "签名选择、拒绝临时签名及更新身份校验测试通过"
+echo "临时签名、正式签名选择及更新身份校验测试通过"
