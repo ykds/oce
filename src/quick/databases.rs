@@ -219,9 +219,9 @@ impl Picker {
             }
             let mut p = t.p.clone();
             p.db = db.clone();
-            let sql = db::catalog(&p);
+            let (sql, request) = db::verification(&p);
             self.switching = Some(db);
-            self.job = Some(start(rt, c, p, sql, String::new(), db::Request::Catalog));
+            self.job = Some(start(rt, c, p, sql, String::new(), request));
             c.request_repaint();
         }
         false

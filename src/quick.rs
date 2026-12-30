@@ -78,7 +78,7 @@ mod tests {
         ));
         let mut catalog = Grid::default();
         catalog.rows.push(vec![Some("devices".into())]);
-        app.apply_quick_database("analytics".into(), catalog);
+        app.apply_quick_database(&Context::default(), "analytics".into(), catalog);
         assert_eq!(app.active.as_ref().unwrap().db, "analytics");
         assert_eq!(targets(&app.list, &app.sessions)[0].db, "analytics");
         assert_eq!(app.sessions.open[&p.id].objects[0].1, "devices");
@@ -278,7 +278,7 @@ impl App {
         c.request_repaint();
     }
 
-    fn apply_quick_database(&mut self, db: String, grid: Grid) {
+    fn apply_quick_database(&mut self, c: &Context, db: String, grid: Grid) {
         let q = &mut self.quick;
         q.databases = None;
         q.refocus = true;
@@ -290,7 +290,11 @@ impl App {
         q.drawer = false;
         let profile = t.p.clone();
         self.sessions.cancel_catalog(&profile.id);
-        self.accept_catalog(profile, false, grid, true);
+        if profile.engine == TDengine {
+            self.accept_td_probe(c, profile, true);
+        } else {
+            self.accept_catalog(profile, false, grid, true);
+        }
     }
 
     pub fn quick_windows(&mut self, c: &Context) {
@@ -300,7 +304,7 @@ impl App {
             .as_mut()
             .and_then(databases::Picker::verified)
         {
-            self.apply_quick_database(db, grid);
+            self.apply_quick_database(c, db, grid);
             c.request_repaint();
         }
         let q = &mut self.quick;
@@ -310,6 +314,7 @@ impl App {
                     && q.selected.is_some()
                     && t.p.db.is_empty()
                     && session.profile.db.is_empty()
+                    && session.catalog_ready
                     && session.browsing
                     && t.job.is_none()
                     && !t.edit.dirty()

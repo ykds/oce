@@ -612,7 +612,7 @@ impl App {
         if let Some((r, ms)) = poll(&mut self.test) {
             let saving = std::mem::take(&mut self.saving);
             match r {
-                Ok(grid) if saving => match self.commit_verified(&p, grid) {
+                Ok(grid) if saving => match self.commit_verified(c, &p, grid) {
                     Ok(()) => {
                         self.login = None;
                         self.resume_favorite(c, &p);
@@ -743,14 +743,14 @@ impl App {
                             Err(e) => self.profile_error(e),
                             Ok(()) => {
                                 self.notice = "测试中…".into();
-                                let query = db::catalog(&candidate);
+                                let (query, request) = db::verification(&candidate);
                                 self.test = Some(start(
                                     &self.rt,
                                     c,
                                     candidate,
                                     query,
                                     String::new(),
-                                    db::Request::Catalog,
+                                    request,
                                 ));
                             }
                         }
@@ -1328,7 +1328,7 @@ impl eframe::App for App {
         }
         self.exit.handle_request(c);
         self.menu_events(c);
-        self.poll_catalogs();
+        self.poll_catalogs(c);
         for t in &mut self.tabs {
             t.poll_result();
         }

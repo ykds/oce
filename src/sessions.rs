@@ -1,15 +1,25 @@
 use super::*;
 use std::collections::HashMap;
 
+#[derive(PartialEq)]
+enum Stage {
+    Probe,
+    Catalog,
+    Append(db::TdPage),
+}
+
 struct Request {
     profile: Profile,
     browsing: bool,
     job: Option<Job>,
+    stage: Stage,
 }
 
 pub struct Session {
     pub profile: Profile,
     pub browsing: bool,
+    pub catalog_ready: bool,
+    pub next_catalog: Option<db::TdPage>,
     pub tree: schema::Tree,
     pub objects: Vec<(String, String)>,
 }
@@ -58,19 +68,22 @@ impl Sessions {
     }
 
     pub fn status(&self, id: &str) -> Status {
-        if self.pending.contains_key(id) {
-            if self.open.contains_key(id) {
-                Status::Online
-            } else {
-                Status::Connecting
-            }
+        if self.open.contains_key(id)
+            && (self.refreshing(id)
+                || !self.errors.contains_key(id)
+                || self.open[id].profile.engine == TDengine)
+        {
+            Status::Online
+        } else if self.refreshing(id) {
+            Status::Connecting
         } else if self.errors.contains_key(id) {
             Status::Failed
-        } else if self.open.contains_key(id) {
-            Status::Online
         } else {
             Status::Offline
         }
+    }
+    pub(super) fn catalog_error(&self, id: &str) -> Option<&str> {
+        self.errors.get(id).map(|(_, _, message)| message.as_str())
     }
     pub fn refreshing(&self, id: &str) -> bool {
         self.pending.contains_key(id)
@@ -91,30 +104,36 @@ impl Sessions {
 
 impl App {
     fn load_catalog(&mut self, c: &Context, p: Profile, browsing: bool) {
-        let sql = if browsing {
-            db::databases(&p)
-        } else {
-            db::catalog(&p)
-        };
-        let job = start(
-            &self.rt,
-            c,
-            p.clone(),
-            sql,
-            String::new(),
-            db::Request::Catalog,
-        );
         self.sessions.focus = Some(p.id.clone());
+        self.queue_catalog(c, p, browsing, Stage::Catalog);
+    }
 
+    fn queue_catalog(&mut self, c: &Context, p: Profile, browsing: bool, stage: Stage) {
+        let (sql, request) = match stage {
+            Stage::Probe => db::verification(&p),
+            Stage::Catalog if browsing => (db::databases(&p), db::Request::Catalog),
+            Stage::Catalog => (db::catalog(&p), db::Request::Catalog),
+            Stage::Append(page) => (page.sql(&p), db::Request::More(page)),
+        };
+        let job = start(&self.rt, c, p.clone(), sql, String::new(), request);
         self.sessions.pending.insert(
             p.id.clone(),
             Request {
                 profile: p,
                 browsing,
+                stage,
                 job: Some(job),
             },
         );
     }
+    pub(super) fn more_tables(&mut self, c: &Context, id: &str) {
+        let session = &self.sessions.open[id];
+        let Some(page) = session.next_catalog else {
+            return;
+        };
+        self.queue_catalog(c, session.profile.clone(), false, Stage::Append(page));
+    }
+
     pub(super) fn prepare_connection(&mut self, p: &mut Profile) -> bool {
         if !p.needs_password || !p.password.is_empty() {
             return true;
@@ -153,7 +172,18 @@ impl App {
 
     pub fn connect(&mut self, c: &Context, p: Profile) {
         let browse = p.db.is_empty();
-        self.load_catalog(c, p, browse)
+        if p.engine == TDengine
+            && !self
+                .sessions
+                .open
+                .get(&p.id)
+                .is_some_and(|s| s.profile.db == p.db)
+        {
+            self.sessions.focus = Some(p.id.clone());
+            self.queue_catalog(c, p, browse, Stage::Probe);
+        } else {
+            self.load_catalog(c, p, browse);
+        }
     }
     pub fn browse_databases(&mut self, c: &Context, p: &Profile) {
         self.load_catalog(c, p.clone(), true)
@@ -210,7 +240,7 @@ impl App {
             self.connect(c, p)
         }
     }
-    pub fn poll_catalogs(&mut self) {
+    pub fn poll_catalogs(&mut self, c: &Context) {
         let completed: Vec<_> = self
             .sessions
             .pending
@@ -235,6 +265,11 @@ impl App {
                 self.sessions.focus = None
             }
             match result {
+                Err(e) if p.engine == TDengine && request.stage != Stage::Probe => {
+                    self.sessions
+                        .errors
+                        .insert(id, (p, browsing, e.to_string()));
+                }
                 Err(Failure::Authentication) => {
                     let mut retry = p;
                     retry.password = String::new();
@@ -257,10 +292,56 @@ impl App {
                         .errors
                         .insert(id, (p, browsing, e.to_string()));
                 }
+                Ok(_) if request.stage == Stage::Probe => self.accept_td_probe(c, p, focus),
+                Ok(grid) if matches!(request.stage, Stage::Append(_)) => {
+                    if let Some(session) = self
+                        .sessions
+                        .open
+                        .get_mut(&id)
+                        .filter(|s| !s.browsing && s.profile.db == p.db)
+                    {
+                        session.objects.extend(
+                            grid.rows
+                                .into_iter()
+                                .filter_map(|row| Some((String::new(), row.into_iter().next()??))),
+                        );
+                        session.next_catalog = grid.next_catalog;
+                        self.sessions.errors.remove(&id);
+                        self.sessions.mcp.revoke(&id);
+                        self.sync_mcp(mcp::install::registered());
+                    }
+                }
                 Ok(grid) => self.accept_catalog(p, browsing, grid, focus),
             }
         }
     }
+    pub(super) fn accept_td_probe(&mut self, c: &Context, p: Profile, focus: bool) {
+        let id = p.id.clone();
+        let browsing = p.db.is_empty();
+        self.sessions.errors.remove(&id);
+        self.sessions.mcp.revoke(&id);
+        if !browsing {
+            self.quick.follow_database(&p);
+        }
+        // SQL is available immediately. MCP still requires a verified catalog.
+        self.sessions.open.insert(
+            id,
+            Session {
+                profile: p.clone(),
+                browsing,
+                catalog_ready: false,
+                next_catalog: None,
+                tree: Default::default(),
+                objects: Vec::new(),
+            },
+        );
+        if focus {
+            self.activate(p.clone());
+            self.catalog_open = true;
+        }
+        self.queue_catalog(c, p, browsing, Stage::Catalog);
+    }
+
     pub fn accept_verified(&mut self, p: Profile, grid: Grid) {
         self.sessions.remove(&p.id);
         self.quick.reconnect(&p);
@@ -310,6 +391,8 @@ impl App {
             Session {
                 profile: p.clone(),
                 browsing,
+                catalog_ready: true,
+                next_catalog: grid.next_catalog,
                 tree,
                 objects,
             },
@@ -326,7 +409,11 @@ impl App {
             return;
         }
         for (id, session) in &sessions.open {
-            if session.browsing || session.profile.db.is_empty() || sessions.mcp.enabled(id) {
+            if !session.catalog_ready
+                || session.browsing
+                || session.profile.db.is_empty()
+                || sessions.mcp.enabled(id)
+            {
                 continue;
             }
             if let Err(e) = sessions
@@ -544,6 +631,11 @@ impl App {
                             continue;
                         }
                         if row.select || row.action {
+                            if status == Status::Online && p.engine == TDengine {
+                                selected_online = true;
+                                self.activate(opened.unwrap());
+                                continue;
+                            }
                             if self.sessions.refreshing(&p.id) {
                                 self.sessions.focus = Some(p.id.clone());
                                 continue;
@@ -552,7 +644,11 @@ impl App {
                                 let mut retry = failed.clone();
                                 let browsing = *browsing;
                                 if self.prepare_connection(&mut retry) {
-                                    self.load_catalog(&c, retry, browsing)
+                                    if retry.engine == TDengine {
+                                        self.connect(&c, retry)
+                                    } else {
+                                        self.load_catalog(&c, retry, browsing)
+                                    }
                                 }
                             } else if let Some(prior) = opened {
                                 selected_online = true;
@@ -596,6 +692,37 @@ mod tests {
         p.password.clear();
         assert!(!app.prepare_connection(&mut p));
         assert!(app.login == Some(auth::Login::Normal) && app.draft.is_some());
+    }
+
+    #[test]
+    fn td_catalog_failure_keeps_sql_online_and_mcp_closed() {
+        let c = Context::default();
+        let mut app = App::new(&c);
+        let mut p = TDengine.new_profile();
+        p.host = "127.0.0.1".into();
+        p.port = 0; // Fail profile validation locally without contacting a server.
+        p.db = "example".into();
+        app.accept_td_probe(&c, p.clone(), true);
+        assert!(app.sessions.refreshing(&p.id));
+        assert_eq!(app.sessions.status(&p.id), Status::Online);
+        app.sync_mcp(true);
+        assert!(!app.sessions.mcp.enabled(&p.id));
+        app.open(p.clone(), None);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.sessions.refreshing(&p.id) {
+            assert!(Instant::now() < deadline);
+            app.poll_catalogs(&c);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(app.sessions.catalog_error(&p.id).is_some());
+        assert_eq!(app.sessions.status(&p.id), Status::Online);
+        assert!(!app.catalog_open && app.draft.is_none());
+        assert_eq!(app.tabs[app.idx].p.db, p.db);
+        assert!(!app.sessions.open[&p.id].catalog_ready);
+        app.connect(&c, p.clone());
+        assert!(app.sessions.refreshing(&p.id));
+        app.sessions.cancel_catalog(&p.id);
+        assert_eq!(app.sessions.status(&p.id), Status::Online);
     }
 
     #[test]
@@ -666,6 +793,7 @@ mod tests {
             Request {
                 profile: p.clone(),
                 browsing: false,
+                stage: Stage::Catalog,
                 job: None,
             },
         );
@@ -693,6 +821,8 @@ mod tests {
                 Session {
                     profile: p.clone(),
                     browsing: false,
+                    catalog_ready: true,
+                    next_catalog: None,
                     tree: Default::default(),
                     objects: vec![],
                 },

@@ -569,7 +569,7 @@ mod tests {
         let mut draft = app.draft.take().unwrap();
         assert!(!draft.remember);
         draft.password = "temporary-fixture".into();
-        app.commit_verified(&draft, Grid::default())?;
+        app.commit_verified(&c, &draft, Grid::default())?;
         assert_eq!(app.sessions.open[&p.id].profile.password, draft.password);
         app.disconnect(&p.id);
         assert!(app.list[0].password.is_empty());

@@ -100,7 +100,55 @@ impl App {
             }
             return;
         }
-        workspace::search(ui, &mut self.filter, browsing);
+        let session = &self.sessions.open[&p.id];
+        if p.engine == TDengine
+            && !pending
+            && let Some(error) = self.sessions.catalog_error(&p.id)
+        {
+            ui.colored_label(ui.visuals().error_fg_color, "目录加载失败，可刷新重试")
+                .on_hover_text(error);
+        }
+        if !session.catalog_ready {
+            if pending {
+                ui.weak(if browsing {
+                    "正在加载数据库…"
+                } else {
+                    "正在加载目录，可先执行 SQL"
+                });
+            } else if self.sessions.catalog_error(&p.id).is_none() {
+                ui.weak("点击刷新加载目录");
+            }
+            return;
+        }
+        if let Some(page) = session.next_catalog {
+            let label = if page == db::TdPage::Tables(0) {
+                "加载普通表和子表"
+            } else {
+                "加载更多"
+            };
+            if session.objects.is_empty() {
+                ui.weak("当前库没有可见的超级表");
+                if ui.add_enabled(!pending, Button::new(label)).clicked() {
+                    self.more_tables(&c, &p.id);
+                }
+                return;
+            }
+            workspace::search_field(ui, &mut self.filter, "搜索已加载的对象");
+            ui.horizontal(|ui| {
+                ui.weak(format!(
+                    "已加载 {} 项",
+                    self.sessions.open[&p.id].objects.len()
+                ));
+                if ui
+                    .add_enabled(!self.sessions.refreshing(&p.id), Button::new(label))
+                    .clicked()
+                {
+                    self.more_tables(&c, &p.id);
+                }
+            });
+        } else {
+            workspace::search(ui, &mut self.filter, browsing);
+        }
         let needle = self.filter.to_lowercase();
         let grouped = p.engine == Postgres && !browsing;
         let session = self.sessions.open.get_mut(&p.id).unwrap();

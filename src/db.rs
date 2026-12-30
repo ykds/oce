@@ -14,6 +14,7 @@ pub struct Grid {
     pub target: Option<crate::edit::write::Target>,
     pub rows: Vec<Vec<Option<String>>>,
     pub limited: bool,
+    pub next_catalog: Option<TdPage>,
     pub message: String,
     size: usize,
     metadata: bool,
@@ -55,6 +56,48 @@ impl Grid {
         ))
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TdPage {
+    Stables(usize),
+    Tables(usize),
+}
+
+impl TdPage {
+    fn first(p: &Profile) -> Self {
+        if matches!(p.db.as_str(), "information_schema" | "performance_schema") {
+            Self::Tables(0)
+        } else {
+            Self::Stables(0)
+        }
+    }
+
+    pub fn sql(self, p: &Profile) -> String {
+        let (field, source, offset) = match self {
+            Self::Stables(n) => ("stable_name", "ins_stables", n),
+            Self::Tables(n) => ("table_name", "ins_tables", n),
+        };
+        let db = p.db.replace('\\', "\\\\").replace('\'', "\\'");
+        format!(
+            "SELECT {field} FROM information_schema.{source} WHERE db_name='{db}' ORDER BY {field} LIMIT {} OFFSET {offset}",
+            crate::paging::SIZE + 1
+        )
+    }
+
+    fn finish(self, grid: &mut Grid) {
+        let size = crate::paging::SIZE;
+        if grid.rows.len() > size {
+            grid.rows.truncate(size);
+            grid.next_catalog = Some(match self {
+                Self::Stables(n) => Self::Stables(n + size),
+                Self::Tables(n) => Self::Tables(n + size),
+            });
+        } else if matches!(self, Self::Stables(_)) {
+            // Even a limited ins_tables query can sort millions of child tables.
+            grid.next_catalog = Some(Self::Tables(0));
+        }
+    }
+}
+
 pub fn catalog(p: &Profile) -> String {
     if p.db.is_empty() {
         return databases(p);
@@ -67,7 +110,7 @@ pub fn catalog(p: &Profile) -> String {
             "SELECT database,name FROM system.tables WHERE database=currentDatabase() ORDER BY name"
         }
         MongoDB => "",
-        TDengine => "SHOW TABLES",
+        TDengine => return TdPage::first(p).sql(p),
     };
     query.into()
 }
@@ -112,8 +155,18 @@ pub mod settings;
 pub enum Request {
     Settings(settings::Section),
     Catalog,
+    More(TdPage),
+    Probe,
     Query,
     Page(usize),
+}
+
+pub fn verification(p: &Profile) -> (String, Request) {
+    if p.engine == TDengine {
+        (String::new(), Request::Probe)
+    } else {
+        (catalog(p), Request::Catalog)
+    }
 }
 
 #[cfg(test)]
@@ -137,7 +190,8 @@ pub async fn execute(
     collection: String,
     request: Request,
 ) -> Result<Grid> {
-    let meta = matches!(request, Request::Catalog);
+    let meta = matches!(request, Request::Catalog | Request::More(_));
+    let probe = matches!(request, Request::Probe) && p.engine == TDengine;
     let offset = if let Request::Page(offset) = request {
         if p.engine != MongoDB {
             let body = sql.trim_end().trim_end_matches(';');
@@ -149,7 +203,7 @@ pub async fn execute(
     };
     p.validate()?;
     ensure!(
-        !p.db.is_empty() || (meta && sql == databases(&p)),
+        !p.db.is_empty() || probe || (meta && sql == databases(&p)),
         "请先选择数据库"
     );
     if let Request::Settings(section) = request {
@@ -192,17 +246,17 @@ pub async fn execute(
                     http(p, q, meta).await
                 }
             }
-            if meta
-                && sql == "SHOW TABLES"
-                && !matches!(p.db.as_str(), "information_schema" | "performance_schema")
-            {
-                let mut stables = query(&p, "SHOW STABLES", meta).await?;
-                let tables = query(&p, &sql, meta).await?;
-                stables.rows.extend(tables.rows);
-                Ok(stables)
-            } else {
-                query(&p, &sql, meta).await
+            if probe {
+                return query(&p, "SELECT SERVER_VERSION()", false).await;
             }
+            let page = match request {
+                Request::More(page) => page,
+                Request::Catalog if sql != databases(&p) => TdPage::first(&p),
+                _ => return query(&p, &sql, meta).await,
+            };
+            let mut grid = query(&p, &sql, true).await?;
+            page.finish(&mut grid);
+            Ok(grid)
         }
         _ => http(&p, &sql, meta).await,
     }
@@ -328,7 +382,8 @@ async fn http(p: &Profile, q: &str, meta: bool) -> Result<Grid> {
     Ok(g)
 }
 pub fn http_client(p: &Profile) -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder();
+    // Resolve database hosts locally, including short names using DNS search domains.
+    let mut builder = reqwest::Client::builder().no_proxy();
     if !p.cluster.extra.is_empty() {
         builder = builder.connect_timeout(Duration::from_secs(3));
     }
@@ -688,6 +743,11 @@ async fn live() -> Result<()> {
                 crate::auth::authentication_error(&err),
                 "rejected password not recognized: {err:#}"
             );
+            if kind == TDengine {
+                let probe =
+                    execute(p.clone(), String::new(), String::new(), Request::Probe).await?;
+                ensure!(probe.rows.len() == 1, "missing server version");
+            }
             let meta = run(p.clone(), catalog(&p), String::new(), true).await?;
             p.db = match kind {
                 Postgres => "postgres",
@@ -761,6 +821,38 @@ async fn live() -> Result<()> {
     Ok(())
 }
 #[test]
+fn td_catalog_lookahead_is_not_displayed_or_skipped() {
+    for (page, next) in [
+        (TdPage::Stables(0), TdPage::Stables(200)),
+        (TdPage::Tables(200), TdPage::Tables(400)),
+    ] {
+        for n in [0, 199, 200, 201] {
+            let mut grid = Grid::new(true);
+            grid.rows = (0..n).map(|i| vec![Some(i.to_string())]).collect();
+            page.finish(&mut grid);
+            assert_eq!(grid.rows.len(), n.min(200));
+            let expected = match page {
+                _ if n > 200 => Some(next),
+                TdPage::Stables(_) => Some(TdPage::Tables(0)),
+                TdPage::Tables(_) => None,
+            };
+            assert_eq!(grid.next_catalog, expected);
+        }
+    }
+}
+
+#[test]
+fn td_catalog_is_bounded() {
+    let mut p = TDengine.new_profile();
+    p.db = "hps".into();
+    let sql = catalog(&p);
+    assert!(sql.contains("ins_stables"), "{sql}");
+    assert!(sql.ends_with("LIMIT 201 OFFSET 0"));
+    p.db = "information_schema".into();
+    assert!(catalog(&p).contains("ins_tables"));
+}
+
+#[test]
 fn optional_database_lists_visible_databases() {
     for kind in [Postgres, ClickHouse, MongoDB, TDengine] {
         let mut p = kind.new_profile();
@@ -824,7 +916,7 @@ mod cluster_tests {
                 .await
                 .unwrap();
         });
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = http_client(&p).unwrap();
         let err = tokio::time::timeout(
             Duration::from_secs(2),
             http_read(&client, &p, "SELECT 1", false),

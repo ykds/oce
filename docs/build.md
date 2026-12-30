@@ -29,7 +29,11 @@ open dist/OCE.app
 
 权限验收使用 `OCE_TEST_DARK=1 MCP_CHECK=permissions node tests/ui.cjs 210,145 55,758 212,492 406,460 406,374 785,554 restart 210,145 55,758 212,492 800,235 785,554`，覆盖新增与批量新增共用授权、拒绝未授权的批量更新和删除、重启及恢复默认。
 
-MCP 验收使用 `cargo test --locked --offline` 的本地 MongoDB 模拟服务，并在构建 mirror 后运行 `MCP_CHECK=1 TD_CHECK=1 node tests/ui.cjs 210,112 210,112`。两者都需要本机回环端口权限。
+TDengine 目录分页验收使用 `TD_CHECK=1 TD_CATALOG_CHECK=1 node tests/ui.cjs 210,145 1010,205 1010,205`，确认先验证连接并读取超级表，点击「加载普通表和子表」后才请求首批 200 张表，再点「加载更多」读取下一批。
+
+在隔离的 mirror 目录运行 `TD_CHECK=1 TD_SAVE_CHECK=delay node tests/ui.cjs 247,145 811,615 750,428 470,159 sql-input 1135,78`，验证「保存并连接」不等待目录返回即可执行 SQL。改用 `TD_SAVE_CHECK=error` 验证目录返回 503 后仍能查询。
+
+MCP 验收使用 `cargo test --locked --offline` 的本地 MongoDB 模拟服务，并在构建 mirror 后运行 `MCP_CHECK=1 TD_CHECK=1 node tests/ui.cjs 210,145 210,145`。两者都需要本机回环端口权限。
 
 运行 `bash tests/signing.sh` 检查临时签名、正式签名选择和更新校验。运行 `bash packaging/build.sh` 构建本机应用，再运行 `bash packaging/dmg.sh` 生成并验证带有 Finder 文件图标和挂载卷图标的 `dist/OCE.dmg`。如使用本项目内工具链，可在当前终端执行
 
@@ -62,7 +66,7 @@ AUTH=1 MODE=keychain LONG_DB=1 REMEMBER=yes EXPECT=11 node tests/ui.cjs 210,112 
 
 Playwright 验收需要 Node 可找到 playwright 模块并安装 Chrome。仅测试版使用 .tools 目录内的截图和指针事件文件交换。模拟 ClickHouse 返回表名和预览结果，检查渲染变化和请求，截图由人工复核。测试版请勿输入真实凭据。
 
-多节点界面回归可执行 `NODE_CHECK=paste node tests/ui.cjs 210,31 530,232 446,385 paste-nodes 807,667`。执行 `NODE_CHECK=existing MCP_CHECK=1 TD_CHECK=1 node tests/ui.cjs 210,112 210,112` 验证首节点离线时的 MCP 查询。
+多节点界面回归可执行 `NODE_CHECK=paste node tests/ui.cjs 210,31 530,232 446,385 paste-nodes 807,667`。执行 `NODE_CHECK=existing MCP_CHECK=1 TD_CHECK=1 node tests/ui.cjs 210,145 210,145` 验证首节点离线时的 MCP 查询。
 
 真实集成测试使用 Docker，设置 TD_PASS 为临时容器的默认测试密码后执行 `bash tests/live.sh`。脚本只应在本机隔离测试环境运行。已验证 PostgreSQL 16、ClickHouse 24、MongoDB 7 空集合查询及聚合、TDengine 3.0.5.0 和 3.4.2.2.community 的 REST 和 WebSocket 版本查询。PG 和 CH 百万行生成查询验证达到预览上限后截断，未测完整导出和大查询内存峰值。
 

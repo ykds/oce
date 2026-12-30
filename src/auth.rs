@@ -226,16 +226,10 @@ impl App {
         }
         self.notice = "正在验证连接…".into();
         self.saving = true;
-        self.test = Some(start(
-            &self.rt,
-            c,
-            p.clone(),
-            db::catalog(p),
-            String::new(),
-            db::Request::Catalog,
-        ));
+        let (sql, request) = db::verification(p);
+        self.test = Some(start(&self.rt, c, p.clone(), sql, String::new(), request));
     }
-    pub fn commit_verified(&mut self, p: &Profile, grid: Grid) -> anyhow::Result<()> {
+    pub fn commit_verified(&mut self, c: &Context, p: &Profile, grid: Grid) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self
                 .tabs
@@ -261,7 +255,13 @@ impl App {
                 tab.error.clear();
             }
         }
-        self.accept_verified(p.clone(), grid);
+        if p.engine == TDengine {
+            self.sessions.cancel_catalog(&p.id);
+            self.quick.reconnect(p);
+            self.accept_td_probe(c, p.clone(), true);
+        } else {
+            self.accept_verified(p.clone(), grid);
+        }
         Ok(())
     }
     pub fn password_dialog(&mut self, c: &Context, p: &mut Profile) -> bool {
