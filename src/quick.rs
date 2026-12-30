@@ -344,16 +344,6 @@ impl App {
         } else {
             targets(&self.list, &self.sessions)
         };
-        let objects = q
-            .query
-            .as_ref()
-            .and_then(|t| {
-                self.sessions
-                    .open
-                    .get(&t.p.id)
-                    .filter(|s| s.profile.db == t.p.db)
-            })
-            .map_or(&[][..], |s| s.objects.as_slice());
         let focus = std::mem::take(&mut q.focus);
         if !q.editing && (focus || choices.len() != q.count || q.picker == Vec2::ZERO) {
             q.picker = measure(c, &choices);
@@ -384,7 +374,7 @@ impl App {
             }
             q.show(
                 c,
-                (&choices, objects),
+                (&choices, &self.sessions),
                 &self.brand,
                 &self.rt,
                 &self.favorites,
@@ -419,7 +409,7 @@ impl App {
                 shortcut::map_cancel(ctx);
                 q.show(
                     ctx,
-                    (&choices, objects),
+                    (&choices, &self.sessions),
                     &self.brand,
                     &self.rt,
                     &self.favorites,
@@ -511,7 +501,7 @@ impl Quick {
     fn show(
         &mut self,
         c: &Context,
-        (choices, objects): (&[&Profile], &[(String, String)]),
+        (choices, sessions): (&[&Profile], &sessions::Sessions),
         brand: &brand::Brand,
         rt: &tokio::runtime::Runtime,
         library: &favorites::Library,
@@ -562,7 +552,7 @@ impl Quick {
                         drawer.min.y += DRAWER_TOP;
                         surface(drawer);
                     }
-                    self.editor(ui, rt, library, brand, objects);
+                    self.editor(ui, rt, library, brand, sessions);
                 } else {
                     if choices.is_empty() {
                         surface(screen);
@@ -802,7 +792,7 @@ impl Quick {
         rt: &tokio::runtime::Runtime,
         library: &favorites::Library,
         brand: &brand::Brand,
-        objects: &[(String, String)],
+        sessions: &sessions::Sessions,
     ) {
         let t = self.query.as_mut().unwrap();
         t.poll_result();
@@ -901,8 +891,7 @@ impl Quick {
                             .layouter(&mut editor::highlight)
                             .show(ui);
                         if t.p.engine != MongoDB {
-                            t.complete
-                                .show(ui, &mut output, &mut t.sql, objects, &t.grid.cols);
+                            t.complete_sql(ui, &mut output, sessions, rt);
                         }
                         if !modal && (first || refocus) {
                             output.response.request_focus();

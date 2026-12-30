@@ -25,6 +25,20 @@ open dist/OCE.app
 
 ### MCP 与界面回归
 
+在隔离的 mirror 目录运行以下用例，分别检查快捷查询和工作台。首次输入 `WHERE ti` 应显示 `time`，按 Tab 只补全字段，点击执行或按回车后才发送用户查询。两个用例均使用本地 TDengine 模拟服务。
+
+```sh
+TD_CHECK=1 COLUMN_CHECK=1 node tests/ui.cjs 210,145 quick-preview 88,44 fixture tab enter
+TD_CHECK=1 COLUMN_CHECK=1 node tests/ui.cjs 210,145 702,429 move:1135,78 477,160 fixture tab 1135,78
+```
+
+用 ClickHouse 模拟服务验证 JOIN 别名只读取对应表的字段，用 PostgreSQL 模拟服务验证指定 Schema 和表别名。
+
+```sh
+COLUMN_CHECK=1 node tests/ui.cjs 210,145 quick-preview 88,44 fixture tab enter
+OCE_SCHEMA_FIXTURE=1 COLUMN_CHECK=1 node tests/ui.cjs 210,145 702,429 move:1135,78 477,160 fixture tab 1135,78
+```
+
 安装与卸载验收在构建 mirror 后执行 `MCP_INSTALL_CHECK=1 node tests/ui.cjs 210,112 55,758 213,528 398,383 398,424 398,465 799,514 799,514 55,758 213,528 398,424 799,514 398,383 398,465 799,514 799,514`。将 `MCP_INSTALL_CHECK=1` 改为 `MCP_INSTALL_CHECK=workspace` 可在新的空测试目录验证注册前后工作区模式保持不变。测试使用独立的 `.tools/sandbox/agents`，通过 Codex CLI 验证注册信息，并检查其他客户端的配置文件。
 
 权限验收使用 `OCE_TEST_DARK=1 MCP_CHECK=permissions node tests/ui.cjs 210,145 55,758 212,492 406,460 406,374 785,554 restart 210,145 55,758 212,492 800,235 785,554`，覆盖新增与批量新增共用授权、拒绝未授权的批量更新和删除、重启及恢复默认。
