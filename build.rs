@@ -11,4 +11,5 @@ fn main() {
         .compile("oce_menu");
     println!("cargo:rustc-link-lib=framework=Carbon");
     println!("cargo:rustc-link-lib=framework=AppKit");
+    println!("cargo:rustc-link-arg=-Wl,-weak_framework,UniformTypeIdentifiers");
 }
