@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 // AppKit owns the event loop. Deliver actions on the next turn to avoid re-entering egui.
 typedef void (*Notify)(int);
@@ -11,6 +12,32 @@ static NSWindow *namedWindow(NSString *name) {
     for (NSWindow *window in NSApp.windows)
         if ([window.title isEqualToString:name]) return window;
     return nil;
+}
+
+void oce_choose_export(const char *directory, const char *filename, bool json,
+                       void *state, void (*done)(void *, const char *)) {
+    NSString *folder = [NSString stringWithUTF8String:directory];
+    NSString *name = [NSString stringWithUTF8String:filename];
+    // Start the sheet outside the egui update so AppKit can change focus safely.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSWindow *owner = namedWindow(@"OCE");
+        if (!owner || owner.attachedSheet) {
+            done(state, "");
+            return;
+        }
+        NSSavePanel *panel = [NSSavePanel savePanel];
+        panel.prompt = @"选择";
+        panel.canCreateDirectories = YES;
+        if (@available(macOS 11.0, *)) {
+            panel.allowedContentTypes = @[json ? UTTypeJSON : UTTypeCommaSeparatedText];
+        }
+        if (folder.length) panel.directoryURL = [NSURL fileURLWithPath:folder isDirectory:YES];
+        panel.nameFieldStringValue = name;
+        panel.extensionHidden = NO;
+        [panel beginSheetModalForWindow:owner completionHandler:^(NSModalResponse result) {
+            done(state, result == NSModalResponseOK ? (panel.URL.path.UTF8String ?: "") : NULL);
+        }];
+    });
 }
 
 // A system backdrop per visible card, behind the transparent Metal content.

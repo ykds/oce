@@ -38,6 +38,7 @@ fn macos() {
         .compile("oce_menu");
     println!("cargo:rustc-link-lib=framework=Carbon");
     println!("cargo:rustc-link-lib=framework=AppKit");
+    println!("cargo:rustc-link-arg=-Wl,-weak_framework,UniformTypeIdentifiers");
 }
 
 // The Windows resource compiler reads a PNG-backed ICO. Use the same bundled

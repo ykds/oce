@@ -44,6 +44,10 @@ static HWND window(bool quick) {
     return s.found;
 }
 
+HWND oce_main_window(void) {
+    return window(false);
+}
+
 static bool add_icon(void) {
     visible = Shell_NotifyIconW(NIM_ADD, &icon) != FALSE;
     return visible;

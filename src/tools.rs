@@ -1,4 +1,5 @@
 use super::*;
+mod save_dialog;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -57,7 +58,13 @@ mod tests {
             }
         };
         let csv = labels(&mut tab);
-        for name in ["导出格式", "导出范围", "保存位置", "当前页（0 行）"] {
+        for name in [
+            "导出格式",
+            "导出范围",
+            "保存位置",
+            "选择…",
+            "当前页（0 行）",
+        ] {
             assert!(csv.iter().any(|(s, _)| s == name), "{name}");
         }
         assert!(!csv.iter().any(|(s, _)| s == "全部结果"));
@@ -81,6 +88,41 @@ mod tests {
         assert!(action_position(&mut tab).distance(before) < 3.);
         click(&mut tab, "CSV");
         assert!(tab.export.as_ref().unwrap().path.ends_with(".csv"));
+        let selected =
+            std::env::temp_dir().join(format!("导出 数据 {}.csv", Postgres.new_profile().id));
+        let e = tab.export.as_mut().unwrap();
+        let original = e.path.clone();
+        let (tx, rx) = mpsc::channel();
+        e.picker = Some(rx);
+        tx.send(None).unwrap();
+        render(&mut tab, vec![]);
+        assert_eq!(tab.export.as_ref().unwrap().path, original);
+        let e = tab.export.as_mut().unwrap();
+        e.error = "旧错误".into();
+        let (tx, rx) = mpsc::channel();
+        e.picker = Some(rx);
+        tx.send(Some(selected.with_extension("").display().to_string()))
+            .unwrap();
+        render(&mut tab, vec![]);
+        let e = tab.export.as_ref().unwrap();
+        assert_eq!(Path::new(&e.path), selected);
+        assert!(e.all && e.error.is_empty() && !selected.exists());
+        click(&mut tab, "JSON");
+        let selected = selected.with_extension("json");
+        assert_eq!(Path::new(&tab.export.as_ref().unwrap().path), selected);
+        click(&mut tab, "当前页（0 行）");
+        click(&mut tab, "导出");
+        assert!(tab.export.is_none());
+        let contents = std::fs::read_to_string(&selected).unwrap();
+        assert_eq!(contents, r#"{"columns":[],"rows":[]}"#);
+
+        let mut duplicate = Export::new();
+        duplicate.path = selected.display().to_string();
+        tab.export = Some(duplicate);
+        click(&mut tab, "导出");
+        assert!(tab.export.as_ref().unwrap().error.contains("文件已存在"));
+        assert_eq!(std::fs::read_to_string(&selected).unwrap(), contents);
+        std::fs::remove_file(selected).unwrap();
         click(&mut tab, "取消");
         assert!(tab.export.is_none());
     }
@@ -257,6 +299,7 @@ impl Drop for ExportTask {
     }
 }
 pub struct Export {
+    picker: Option<save_dialog::Pending>,
     pub path: String,
     pub all: bool,
     pub json: bool,
@@ -275,10 +318,60 @@ impl Export {
                 .join(format!("oce-{}.csv", Local::now().format("%Y%m%d-%H%M%S")))
                 .display()
                 .to_string(),
+            picker: None,
             all: false,
             json: false,
             error: String::new(),
         }
+    }
+
+    fn extension(&self) -> &'static str {
+        if self.json { "json" } else { "csv" }
+    }
+
+    fn choose(&mut self, ctx: &Context) {
+        let path = Path::new(&self.path);
+        let (dir, name) = if self.path.ends_with(std::path::is_separator) || path.is_dir() {
+            (path, None)
+        } else {
+            (path.parent().unwrap_or(Path::new("")), path.file_name())
+        };
+        let filename = name.and_then(|n| n.to_str()).unwrap_or("oce");
+        match save_dialog::choose(
+            ctx,
+            &dir.to_string_lossy(),
+            &self.filename(filename),
+            self.json,
+        ) {
+            Ok(rx) => self.picker = Some(rx),
+            Err(err) => self.error = format!("无法打开保存对话框：{err}"),
+        }
+    }
+
+    fn filename(&self, name: &str) -> String {
+        let path = Path::new(name);
+        let ext = self.extension();
+        match path.extension().and_then(|s| s.to_str()) {
+            Some(s) if s.eq_ignore_ascii_case(ext) => name.to_owned(),
+            Some(s) if s.eq_ignore_ascii_case("csv") || s.eq_ignore_ascii_case("json") => {
+                path.with_extension(ext).display().to_string()
+            }
+            _ => format!("{name}.{ext}"),
+        }
+    }
+
+    fn poll_picker(&mut self) {
+        let Some(rx) = &self.picker else { return };
+        match rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return,
+            Ok(None) => (),
+            Ok(Some(path)) if !path.is_empty() => {
+                self.path = self.filename(&path);
+                self.error.clear();
+            }
+            _ => self.error = "无法选择保存位置，请重试或手动输入路径。".into(),
+        }
+        self.picker = None;
     }
 }
 fn create(path: &Path) -> anyhow::Result<BufWriter<std::fs::File>> {
@@ -311,8 +404,11 @@ impl Tab {
         let Some(mut e) = self.export.take() else {
             return;
         };
+        let picking = e.picker.is_some();
+        e.poll_picker();
         let mut cancel = false;
         let mut save = false;
+        let mut browse = false;
         let r = Modal::new(Id::new("export"))
             .frame(
                 Frame::window(&c.style())
@@ -320,7 +416,10 @@ impl Tab {
                     .corner_radius(16.),
             )
             .show(c, |ui| {
-                ui.set_width(436.);
+                if e.picker.is_some() {
+                    ui.disable();
+                }
+                ui.set_width(524.);
                 ui.spacing_mut().item_spacing.y = 5.;
                 let muted = brand::muted(ui);
                 ui.horizontal(|ui| {
@@ -368,7 +467,7 @@ impl Tab {
                                 if ui.add_sized([94., 29.], button).clicked() && !selected {
                                     e.json = json;
                                     e.path = Path::new(&e.path)
-                                        .with_extension(if json { "json" } else { "csv" })
+                                        .with_extension(e.extension())
                                         .display()
                                         .to_string();
                                     e.error.clear();
@@ -398,9 +497,22 @@ impl Tab {
                 ui.label(RichText::new(scope).size(12.).color(muted));
 
                 ui.add_space(11.);
-                if field(ui, ui.available_width(), "保存位置", &mut e.path).changed() {
-                    e.error.clear();
-                }
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), 56.),
+                    Layout::left_to_right(Align::Max),
+                    |ui| {
+                        let width = ui.available_width() - 80. - ui.spacing().item_spacing.x;
+                        let path = field(ui, width, "保存位置", &mut e.path);
+                        if path.changed() {
+                            e.error.clear();
+                        }
+                        path.on_hover_text(&e.path);
+                        browse = ui
+                            .add_sized([80., 36.], Button::new("选择…").corner_radius(8.))
+                            .on_hover_text("选择保存目录和文件名")
+                            .clicked();
+                    },
+                );
                 if !e.error.is_empty() {
                     ui.colored_label(ui.visuals().error_fg_color, &e.error);
                 }
@@ -432,14 +544,26 @@ impl Tab {
                     cancel |= ui.add_sized([76., 30.], Button::new("取消")).clicked();
                 });
             });
-        if cancel || r.should_close() {
+        if cancel || (r.should_close() && !picking) {
             return;
+        }
+        if browse {
+            e.choose(c);
         }
         if save {
             let mongo = self.p.engine == MongoDB;
             let json = e.json;
             let result = (|| -> anyhow::Result<()> {
-                let mut w = create(Path::new(&e.path))?;
+                let mut w = create(Path::new(&e.path)).map_err(|err| {
+                    if err
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists)
+                    {
+                        anyhow::anyhow!("文件已存在，请更换文件名或保存位置。")
+                    } else {
+                        err
+                    }
+                })?;
                 begin(&mut w, &self.grid.cols, mongo, json)?;
                 if e.all
                     && let Some(page) = &self.page
