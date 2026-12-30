@@ -778,16 +778,22 @@ pub(super) fn render_result(ui: &mut Ui, t: &mut Tab) {
     let muted = brand::muted(ui);
     let line = Stroke::new(1_f32, muted.gamma_multiply(0.085));
     let mut row = |ui: &mut Ui, index: Option<usize>| {
+        let deleted = index.is_some_and(|i| t.edit.deleted(i));
+        let marker = if deleted {
+            ui.visuals().error_fg_color
+        } else {
+            blue
+        };
         let (rect, _) = ui.allocate_exact_size(vec2(full, ROW_HEIGHT), Sense::hover());
         if let Some(i) = index
             && t.edit.rows.contains_key(&i)
         {
             ui.painter()
-                .rect_filled(rect, 4., blue.gamma_multiply(0.09));
+                .rect_filled(rect, 4., marker.gamma_multiply(0.09));
             ui.painter().rect_filled(
                 Rect::from_center_size(rect.left_center() + vec2(2., 0.), vec2(3., 22.)),
                 2.,
-                blue,
+                marker,
             );
         }
         if index.is_none() {
@@ -807,9 +813,13 @@ pub(super) fn render_result(ui: &mut Ui, t: &mut Tab) {
         ui.painter().text(
             rect.left_center() + vec2(24., 0.),
             Align2::CENTER_CENTER,
-            index.map_or_else(|| "#".into(), |i| (i + 1).to_string()),
+            if deleted {
+                "待删".into()
+            } else {
+                index.map_or_else(|| "#".into(), |i| (i + 1).to_string())
+            },
             FontId::monospace(12.),
-            brand::muted(ui),
+            if deleted { marker } else { muted },
         );
         let mut left = rect.left() + ROW_NUMBER;
         for (j, &w) in widths.iter().enumerate() {
@@ -868,6 +878,7 @@ pub(super) fn render_result(ui: &mut Ui, t: &mut Tab) {
                 }
                 let mut undo = false;
                 let mut set_null = false;
+                let mut delete = false;
                 response.context_menu(|ui| {
                     if ui.button("复制").clicked() {
                         ui.ctx().copy_text(value.into());
@@ -886,20 +897,41 @@ pub(super) fn render_result(ui: &mut Ui, t: &mut Tab) {
                         }
                         return;
                     }
-                    if t.edit.rows.contains_key(&i) && ui.button("撤销本行修改").clicked() {
-                        undo = true;
+                    if t.edit.rows.contains_key(&i) {
+                        if ui
+                            .button(if deleted {
+                                "撤销删除"
+                            } else {
+                                "撤销本行修改"
+                            })
+                            .clicked()
+                        {
+                            undo = true;
+                            ui.close_menu();
+                        }
+                    } else if edit::Edit::can_delete(grid, t.p.engine, i)
+                        && ui
+                            .button(RichText::new("删除此行").color(ui.visuals().error_fg_color))
+                            .clicked()
+                    {
+                        delete = true;
                         ui.close_menu();
                     }
-                    if grid
-                        .target
-                        .as_ref()
-                        .is_some_and(|x| !x.keys.contains(&j) && !x.locked.contains(&j))
+                    if !deleted
+                        && grid
+                            .target
+                            .as_ref()
+                            .is_some_and(|x| !x.keys.contains(&j) && !x.locked.contains(&j))
                         && ui.button("设为 NULL").clicked()
                     {
                         set_null = true;
                         ui.close_menu();
                     }
                 });
+                if delete {
+                    t.edit.delete(grid, t.p.engine, i);
+                    continue;
+                }
                 if undo {
                     t.edit.undo(grid, i);
                     continue;

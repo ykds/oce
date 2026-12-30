@@ -10,7 +10,8 @@ type Row = Vec<Option<String>>;
 
 #[derive(Default)]
 pub struct Edit {
-    pub rows: BTreeMap<usize, Row>,
+    // None marks a pending deletion. Keep original grid indices until acknowledgement.
+    pub rows: BTreeMap<usize, Option<Row>>,
     active: Option<Input>,
     pub notice: String,
     prompt: Option<Action>,
@@ -35,6 +36,57 @@ pub enum Action {
     Run,
 }
 impl Edit {
+    pub fn deleted(&self, i: usize) -> bool {
+        matches!(self.rows.get(&i), Some(None))
+    }
+    pub fn can_delete(g: &Grid, engine: config::Engine, i: usize) -> bool {
+        let (Some(t), Some(row)) = (&g.target, g.rows.get(i)) else {
+            return false;
+        };
+        if t.table.is_empty() {
+            return false;
+        }
+        match engine {
+            TDengine => false,
+            MongoDB => mongo::original(row).is_ok_and(|v| v.get("_id").is_some()),
+            Postgres | ClickHouse => {
+                !t.keys.is_empty()
+                    && t.keys.iter().all(|&k| matches!(row.get(k), Some(Some(_))))
+                    && (engine != ClickHouse || t.supports_delete(row.len()))
+            }
+        }
+    }
+    pub fn delete(&mut self, g: &Grid, engine: config::Engine, i: usize) {
+        if !self.busy() && Self::can_delete(g, engine, i) && self.finish(g) {
+            if self.rows.contains_key(&i) {
+                self.notice = "请先提交或撤销本行修改。".into();
+                return;
+            }
+            self.rows.insert(i, None);
+            self.redraw = Some(i);
+        }
+    }
+    fn accept_prefix(&mut self, g: &mut Grid, n: usize) {
+        let mut removed = 0;
+        for _ in 0..n {
+            let Some((i, change)) = self.rows.pop_first() else {
+                break;
+            };
+            if let Some(row) = change {
+                g.rows[i - removed] = row;
+            } else {
+                g.rows.remove(i - removed);
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            self.rows = std::mem::take(&mut self.rows)
+                .into_iter()
+                .map(|(i, r)| (i - removed, r))
+                .collect();
+        }
+    }
+
     pub fn set_null(&mut self, g: &Grid, i: usize, j: usize) {
         if !self.busy() && self.finish(g) {
             self.stage(g, i, j, None)
@@ -71,10 +123,19 @@ impl Edit {
         !self.rows.is_empty() || self.active.as_ref().is_some_and(|a| a.initial != a.text)
     }
     pub fn row<'a>(&'a self, g: &'a Grid, i: usize) -> &'a Row {
-        self.rows.get(&i).unwrap_or(&g.rows[i])
+        self.rows
+            .get(&i)
+            .and_then(Option::as_ref)
+            .unwrap_or(&g.rows[i])
     }
     fn stage(&mut self, g: &Grid, i: usize, j: usize, value: Option<String>) {
-        let row = self.rows.entry(i).or_insert_with(|| g.rows[i].clone());
+        let Some(row) = self
+            .rows
+            .entry(i)
+            .or_insert_with(|| Some(g.rows[i].clone()))
+        else {
+            return;
+        };
         row[j] = value;
         if *row == g.rows[i] {
             self.rows.remove(&i);
@@ -82,7 +143,7 @@ impl Edit {
         self.redraw = Some(i);
     }
     pub fn begin(&mut self, g: &Grid, engine: config::Engine, i: usize, j: usize, path: &str) {
-        if self.busy() || !self.finish(g) {
+        if self.busy() || self.deleted(i) || !self.finish(g) {
             return;
         }
         let Some(target) = &g.target else {
@@ -225,7 +286,7 @@ impl Edit {
         }
     }
     pub fn field_action(&mut self, g: &Grid, i: usize, path: &str, add: bool) {
-        if self.busy() || !self.finish(g) {
+        if self.busy() || self.deleted(i) || !self.finish(g) {
             return;
         }
         if add {
@@ -362,10 +423,10 @@ impl Tab {
                 }
                 result => {
                     let (n, err) = result.unwrap_or((0, Some("提交中断，请刷新核对。".into())));
-                    for _ in 0..n {
-                        if let Some((i, row)) = self.edit.rows.pop_first() {
-                            self.grid.rows[i] = row;
-                        }
+                    self.edit.accept_prefix(&mut self.grid, n);
+                    if n > 0 {
+                        self.documents = Default::default();
+                        self.status = format!("本页剩余 {} 行", self.grid.rows.len());
                     }
                     self.edit.saving = None;
                     self.edit.notice = format!(
@@ -428,8 +489,13 @@ impl Tab {
                     let v: Value = serde_json::from_str(value)
                         .context("请填写有效的 JSON 值，字符串需加双引号")?;
                     let i = *index;
-                    let mut doc =
-                        mongo::original(self.edit.rows.get(&i).unwrap_or(&self.grid.rows[i]))?;
+                    let mut doc = mongo::original(
+                        self.edit
+                            .rows
+                            .get(&i)
+                            .and_then(Option::as_ref)
+                            .unwrap_or(&self.grid.rows[i]),
+                    )?;
                     ensure!(doc.get(name.as_str()).is_none(), "字段已存在");
                     doc[name.as_str()] = mongodb::bson::Bson::try_from(v)?.into_canonical_extjson();
                     Ok(doc.to_string())
@@ -451,6 +517,7 @@ impl Tab {
             return;
         };
         let save = matches!(action, Action::Save);
+        let deletes = self.edit.rows.values().filter(|r| r.is_none()).count();
         let r = modal().show(c, |ui| {
             ui.set_width(356.);
             ui.heading(if save {
@@ -462,13 +529,19 @@ impl Tab {
             let n = self.edit.rows.len();
             if save {
                 let source = &self.grid.target.as_ref().unwrap().table;
-                ui.label(format!(
-                    "{} / {} / {}\n即将更新 {n} 条记录，提交后无法撤销。",
-                    self.p.name, self.p.db, source
-                ));
+                ui.label(format!("{} / {} / {}", self.p.name, self.p.db, source));
+                if n > deletes {
+                    ui.label(format!("即将更新 {} 条记录。", n - deletes));
+                }
+                if deletes > 0 {
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        format!("将永久删除 {deletes} 条记录，提交后无法撤销。"),
+                    );
+                }
                 if self.p.engine == ClickHouse {
                     ui.label(
-                        "ClickHouse 按条件逐行更新。并发写入可能影响相同键的记录，无法整批回滚。",
+                        "ClickHouse 按条件逐行写入。并发写入可能影响相同键的记录，无法整批回滚。",
                     );
                 }
                 if self.p.engine == MongoDB {
@@ -481,12 +554,13 @@ impl Tab {
             choices(
                 ui,
                 match action {
+                    Action::Save if deletes > 0 => "确认并删除",
                     Action::Save => "确认写入",
                     Action::Refresh => "放弃并刷新",
                     Action::Page(_) => "放弃并翻页",
                     Action::Run => "放弃并执行",
                 },
-                !save,
+                !save || deletes > 0,
             )
         });
         if r.inner.is_some() || r.should_close() {

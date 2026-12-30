@@ -95,7 +95,7 @@ async fn live_result_edit() -> Result<()> {
             let mut batch = write::Batch {
                 target,
                 cols: g.cols,
-                changes: vec![(0, g.rows[0].clone(), new.clone())],
+                changes: vec![(0, g.rows[0].clone(), Some(new.clone()))],
             };
             let mut done = 0;
             batch.apply(&p, &mut done).await?;
@@ -111,7 +111,7 @@ async fn live_result_edit() -> Result<()> {
             if engine == Postgres {
                 let mut next = new.clone();
                 next[1] = Some("rollback".into());
-                batch.changes.insert(0, (0, new.clone(), next));
+                batch.changes.insert(0, (0, new.clone(), Some(next)));
                 ensure!(
                     batch.apply(&p, &mut done).await.is_err() && read().await?.rows[0] == new,
                     "rollback failed"
@@ -122,6 +122,35 @@ async fn live_result_edit() -> Result<()> {
                 ensure!(
                     batch.apply(&p, &mut done).await.is_err(),
                     "duplicate key accepted"
+                );
+            }
+            batch.changes = vec![(0, g.rows[0].clone(), None)];
+            ensure!(
+                batch.apply(&p, &mut done).await.is_err(),
+                "stale deletion accepted"
+            );
+            batch.changes = vec![(0, new, None)];
+            if engine == ClickHouse {
+                ensure!(
+                    batch.apply(&p, &mut done).await.is_err(),
+                    "duplicate deletion accepted"
+                );
+                batch.changes = vec![(1, g.rows[1].clone(), None)];
+                batch.apply(&p, &mut done).await?;
+                ensure!(
+                    done == 1
+                        && read()
+                            .await?
+                            .rows
+                            .iter()
+                            .all(|r| r[0].as_deref() == Some("1")),
+                    "wrong ClickHouse deletion"
+                );
+            } else {
+                batch.apply(&p, &mut done).await?;
+                ensure!(
+                    done == 1 && read().await?.rows == g.rows[1..],
+                    "wrong deletion"
                 );
             }
             Ok::<_, anyhow::Error>(())
@@ -136,4 +165,55 @@ async fn live_result_edit() -> Result<()> {
         println!("{engine:?} passed");
     }
     Ok(())
+}
+
+#[test]
+fn delete_draft_is_reversible_and_requires_identity() {
+    let mut g = Grid::default();
+    g.rows.push(vec![Some("1".into()), None]);
+    let mut e = Edit::default();
+    e.delete(&g, Postgres, 0);
+    assert!(!e.dirty());
+    g.target = Some(write::Target {
+        keys: vec![0],
+        table: "t".into(),
+        ..Default::default()
+    });
+    e.delete(&g, TDengine, 0);
+    assert!(!e.dirty());
+    e.delete(&g, Postgres, 0);
+    assert!(e.dirty() && e.deleted(0));
+    e.set_null(&g, 0, 1);
+    assert!(e.deleted(0));
+    e.undo(&g, 0);
+    assert!(!e.dirty());
+    g.rows[0][0] = None;
+    assert!(!Edit::can_delete(&g, Postgres, 0));
+}
+
+#[test]
+fn partial_delete_keeps_remaining_drafts_aligned() {
+    let mut g = Grid::default();
+    g.rows = ["a", "b", "c"].map(|x| vec![Some(x.into())]).to_vec();
+    let mut e = Edit::default();
+    e.rows.insert(0, None);
+    e.rows.insert(2, Some(vec![Some("draft".into())]));
+    e.accept_prefix(&mut g, 1);
+    assert_eq!(g.rows[1][0].as_deref(), Some("c"));
+    assert_eq!(e.row(&g, 1)[0].as_deref(), Some("draft"));
+}
+
+#[test]
+fn mongo_delete_requires_original_document_id() {
+    let mut grid = Grid::default();
+    grid.rows.push(vec![Some(r#"{"name":"x"}"#.into())]);
+    grid.target = Some(write::Target {
+        table: "items".into(),
+        ..Default::default()
+    });
+    assert!(!Edit::can_delete(&grid, MongoDB, 0));
+    grid.rows[0][0] = Some(r#"{"_id":"x"}"#.into());
+    assert!(Edit::can_delete(&grid, MongoDB, 0));
+    grid.target = None;
+    assert!(!Edit::can_delete(&grid, MongoDB, 0));
 }

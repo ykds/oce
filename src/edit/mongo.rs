@@ -73,7 +73,7 @@ pub fn convert(v: &Value, text: &str) -> Result<Value> {
 }
 pub fn original(row: &Row) -> Result<Value> {
     Ok(serde_json::from_str(
-        row[0].as_deref().context("文档为空")?,
+        row.first().and_then(Option::as_deref).context("文档为空")?,
     )?)
 }
 pub fn editable(path: &str) -> Result<()> {
@@ -101,8 +101,23 @@ pub async fn apply(p: &Profile, batch: &write::Batch, done: &mut usize) -> Resul
             }
         };
         let before = decode(old)?;
-        let after = decode(new)?;
         let id = before.get("_id").context("缺少 _id")?;
+        let filter =
+            doc! {"_id":{"$eq":id.clone()},"$expr":{"$eq":["$$ROOT",{"$literal":before.clone()}]}};
+        let collation = mongodb::options::Collation::builder()
+            .locale("simple".to_string())
+            .build();
+        let Some(new) = new else {
+            let result = collection.delete_one(filter).collation(collation).await?;
+            ensure!(
+                result.deleted_count == 1,
+                "第 {} 条文档已变化或不存在，请刷新",
+                i + 1
+            );
+            *done += 1;
+            continue;
+        };
+        let after = decode(new)?;
         ensure!(Some(id) == after.get("_id"), "不能修改 _id");
         let mut set = Document::new();
         let mut unset = Document::new();
@@ -129,15 +144,8 @@ pub async fn apply(p: &Profile, batch: &write::Batch, done: &mut usize) -> Resul
         }
         ensure!(!update.is_empty(), "没有有效修改");
         let result = collection
-            .update_one(
-                doc! {"_id":{"$eq":id.clone()},"$expr":{"$eq":["$$ROOT",{"$literal":before}]}},
-                update,
-            )
-            .collation(
-                mongodb::options::Collation::builder()
-                    .locale("simple".to_string())
-                    .build(),
-            )
+            .update_one(filter, update)
+            .collation(collation)
             .await?;
         ensure!(
             result.matched_count == 1,
