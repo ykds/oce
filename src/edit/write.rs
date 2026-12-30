@@ -166,18 +166,28 @@ fn ch_value(s: &Option<String>, ty: &str) -> String {
         Some(s) => format!("accurateCast({}, {})", hex(s), hex(ty)),
     }
 }
+impl Target {
+    pub fn supports_delete(&self, width: usize) -> bool {
+        self.types.len() == width && self.types.iter().all(|ty| scalar(ty))
+    }
+}
 pub struct Batch {
     pub target: Target,
     pub cols: Vec<String>,
-    pub changes: Vec<(usize, Row, Row)>,
+    pub changes: Vec<(usize, Row, Option<Row>)>,
 }
 impl Batch {
-    fn parts(&self, old: &Row, new: &Row, ch: bool) -> Result<(String, String)> {
+    fn parts(&self, old: &Row, new: Option<&Row>, ch: bool) -> Result<(String, Option<String>)> {
         let t = &self.target;
         ensure!(
-            !t.keys.is_empty() && old.len() == self.cols.len() && old.len() == new.len(),
+            !t.keys.is_empty()
+                && old.len() == self.cols.len()
+                && new.is_none_or(|r| old.len() == r.len()),
             "缺少主键或原始列"
         );
+        if ch && new.is_none() {
+            ensure!(t.supports_delete(old.len()), "含无法核对原值的列");
+        }
         let name = |j: usize| {
             if ch {
                 format!(
@@ -198,16 +208,20 @@ impl Batch {
         let mut filter = vec![];
         let mut set = vec![];
         for &j in &t.keys {
-            ensure!(old[j].is_some(), "主键为空");
+            ensure!(matches!(old.get(j), Some(Some(_))), "主键为空");
             filter.push(format!("{}={}", name(j), val(j, &old[j])));
         }
         for j in 0..old.len() {
-            if old[j] != new[j] {
-                ensure!(
-                    !t.keys.contains(&j) && !t.locked.contains(&j),
-                    "受保护列不可写"
-                );
-                set.push(format!("{}={}", name(j), val(j, &new[j])));
+            if new.is_none_or(|r| old[j] != r[j]) {
+                if let Some(row) = new {
+                    ensure!(
+                        !t.keys.contains(&j) && !t.locked.contains(&j),
+                        "受保护列不可写"
+                    );
+                    set.push(format!("{}={}", name(j), val(j, &row[j])));
+                } else if t.keys.contains(&j) {
+                    continue;
+                }
                 if ch {
                     filter.push(match &old[j] {
                         None => format!("isNull({})", name(j)),
@@ -216,8 +230,8 @@ impl Batch {
                 }
             }
         }
-        ensure!(!set.is_empty(), "没有修改");
-        Ok((filter.join(" AND "), set.join(", ")))
+        ensure!(new.is_none() || !set.is_empty(), "没有修改");
+        Ok((filter.join(" AND "), new.map(|_| set.join(", "))))
     }
 
     async fn postgres(&self, p: &Profile) -> Result<()> {
@@ -240,7 +254,7 @@ impl Batch {
             "表已变化，请刷新"
         );
         for (index, old, new) in &self.changes {
-            let (filter, set) = self.parts(old, new, false)?;
+            let (filter, set) = self.parts(old, new.as_ref(), false)?;
             let rows = tx
                 .simple_query(&format!(
                     "SELECT {fields} FROM {table} WHERE {filter} FOR UPDATE"
@@ -262,10 +276,12 @@ impl Batch {
                 "第 {} 行已变化或不存在，请刷新",
                 index + 1
             );
-            let n = tx
-                .execute(&format!("UPDATE {table} SET {set} WHERE {filter}"), &[])
-                .await?;
-            ensure!(n == 1, "第 {} 行更新数量异常", index + 1);
+            let query = match set {
+                Some(set) => format!("UPDATE {table} SET {set} WHERE {filter}"),
+                None => format!("DELETE FROM {table} WHERE {filter}"),
+            };
+            let n = tx.execute(&query, &[]).await?;
+            ensure!(n == 1, "第 {} 行写入数量异常", index + 1);
         }
         tx.commit().await?;
         Ok(())
@@ -274,7 +290,7 @@ impl Batch {
         let client = db::http_client(p)?;
         let table = format!("`{}`", self.target.table);
         for (i, old, new) in &self.changes {
-            let (filter, set) = self.parts(old, new, true)?;
+            let (filter, set) = self.parts(old, new.as_ref(), true)?;
             let read = format!(
                 "SELECT * FROM {table} WHERE {} LIMIT 2",
                 self.target
@@ -290,29 +306,37 @@ impl Batch {
             );
             let found = db::http_read(&client, p, &read, false).await?;
             ensure!(
-                found.cols == self.cols && found.rows.len() == 1 && found.rows[0] == *old,
+                !found.limited
+                    && found.cols == self.cols
+                    && found.rows.len() == 1
+                    && found.rows[0] == *old,
                 "第 {} 行已变化或主键不唯一，请刷新",
                 i + 1
             );
+            let operation = match set {
+                Some(set) => format!("UPDATE {set}"),
+                None => "DELETE".into(),
+            };
             db::http_read(
                 &client,
                 p,
                 &format!(
-                    "ALTER TABLE {table} UPDATE {set} WHERE {filter} SETTINGS mutations_sync=1"
+                    "ALTER TABLE {table} {operation} WHERE {filter} SETTINGS mutations_sync=1"
                 ),
                 false,
             )
             .await?;
-            let (expected, _) = self.parts(new, old, true)?;
-            let check = db::http_read(
-                &client,
-                p,
-                &format!("SELECT * FROM {table} WHERE {expected} LIMIT 2"),
-                false,
-            )
-            .await?;
+            let verify = if let Some(row) = new {
+                let (expected, _) = self.parts(row, Some(old), true)?;
+                format!("SELECT * FROM {table} WHERE {expected} LIMIT 2")
+            } else {
+                read
+            };
+            let check = db::http_read(&client, p, &verify, false).await?;
             ensure!(
-                check.rows.len() == 1 && !check.limited,
+                check.cols == self.cols
+                    && check.rows.len() == usize::from(new.is_some())
+                    && !check.limited,
                 "第 {} 行未能验证，请刷新确认",
                 i + 1
             );
@@ -330,4 +354,27 @@ impl Batch {
         *done = self.changes.len();
         Ok(())
     }
+}
+
+#[test]
+fn delete_predicate_requires_keys_and_matches_clickhouse_values() {
+    let mut batch = Batch {
+        target: Target {
+            keys: vec![0],
+            types: vec!["UInt32".into(), "Nullable(String)".into()],
+            ..Default::default()
+        },
+        cols: vec!["id".into(), "note".into()],
+        changes: vec![],
+    };
+    let row = vec![Some("42".into()), None];
+    let (filter, set) = batch.parts(&row, None, true).unwrap();
+    assert!(filter.starts_with("`id`=accurateCast(") && filter.ends_with(" AND isNull(`note`)"));
+    assert!(set.is_none());
+    batch.target.types[1] = "Array(String)".into();
+    assert!(batch.parts(&row, None, true).is_err());
+    batch.target.keys.push(1);
+    assert!(batch.parts(&row, None, false).is_err());
+    batch.target.keys.clear();
+    assert!(batch.parts(&row, None, false).is_err());
 }

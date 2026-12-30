@@ -214,7 +214,15 @@ impl Worker {
             .as_object_mut()
             .ok_or_else(|| anyhow::anyhow!("缺少参数"))?;
         a.remove("connection");
-        if matches!(name.as_str(), "oce_insert" | "oce_update" | "oce_delete") {
+        if matches!(
+            name.as_str(),
+            "oce_insert"
+                | "oce_update"
+                | "oce_delete"
+                | "oce_insert_many"
+                | "oce_update_many"
+                | "oce_delete_many"
+        ) {
             return self.write(&name, args["arguments"].take()).await;
         }
         if matches!(name.as_str(), "oce_favorites" | "oce_run_favorite") {

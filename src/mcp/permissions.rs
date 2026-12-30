@@ -39,9 +39,9 @@ impl Permissions {
             "oce_describe" => self.describe,
             "oce_query" | "oce_favorites" | "oce_run_favorite" => self.query,
             "oce_batch" => self.query && self.batch,
-            "oce_insert" => self.insert,
-            "oce_update" => self.update,
-            "oce_delete" => self.delete,
+            "oce_insert" | "oce_insert_many" => self.insert,
+            "oce_update" | "oce_update_many" => self.update,
+            "oce_delete" | "oce_delete_many" => self.delete,
             _ => false,
         }
     }

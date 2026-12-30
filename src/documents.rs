@@ -14,6 +14,7 @@ pub struct Documents {
 
 #[derive(Default)]
 struct Card {
+    has_id: bool,
     collapsed: bool,
     // A JSON pointer keeps equally named fields in different branches independent.
     limits: HashMap<String, usize>,
@@ -104,6 +105,7 @@ impl Card {
     fn rebuild(&mut self, raw: &str) {
         self.lines.clear();
         let root = parse(raw);
+        self.has_id = root.get("_id").is_some();
         if root.is_object() || root.is_array() {
             self.children(&root, "", 0);
         }
@@ -210,9 +212,11 @@ impl Documents {
             workspace::empty(ui, "查询成功，暂无数据", "可以调整筛选条件后重新执行");
             return;
         }
-        let raw = |i: usize| grid.rows[i][0].as_deref().unwrap_or("null");
+
         if reset_scroll || self.cards.len() != grid.rows.len() {
-            self.cards = (0..grid.rows.len()).map(|i| Card::new(raw(i))).collect();
+            self.cards = (0..grid.rows.len())
+                .map(|i| Card::new(edit.row(grid, i)[0].as_deref().unwrap_or("null")))
+                .collect();
         }
         if let Some(i) = edit.redraw.take()
             && let Some(card) = self.cards.get_mut(i)
@@ -254,7 +258,10 @@ impl Documents {
                 let rect = Rect::from_min_size(origin + vec2(1., top), vec2(width, h));
                 let p = ui.painter().with_clip_rect(rect);
                 let hover = ui.rect_contains_pointer(rect);
-                let border = if changed {
+                let deleted = edit.deleted(i);
+                let border = if deleted {
+                    ui.visuals().error_fg_color
+                } else if changed {
                     accent
                 } else if hover {
                     accent.gamma_multiply(0.34)
@@ -322,21 +329,36 @@ impl Documents {
                         .unwrap_or_else(|_| raw().into()),
                     );
                 }
-                if changed {
+                let can_delete = !changed && grid.target.is_some() && card.has_id;
+                if can_delete || changed {
                     let reset =
-                        Rect::from_center_size(copy.center() - vec2(67., 0.), vec2(54., 22.));
+                        Rect::from_center_size(copy.center() - vec2(78., 0.), vec2(76., 22.));
                     let resp = ui
                         .interact(reset, base.with("undo"), Sense::click())
                         .on_hover_cursor(CursorIcon::PointingHand);
                     p.text(
                         reset.center(),
                         Align2::CENTER_CENTER,
-                        "撤销",
+                        if deleted {
+                            "撤销删除"
+                        } else if changed {
+                            "撤销"
+                        } else {
+                            "删除文档"
+                        },
                         FontId::proportional(12.),
-                        accent,
+                        if changed && !deleted {
+                            accent
+                        } else {
+                            ui.visuals().error_fg_color
+                        },
                     );
                     if resp.clicked() && !edit.busy() {
-                        edit.undo(grid, i);
+                        if can_delete {
+                            edit.delete(grid, MongoDB, i);
+                        } else {
+                            edit.undo(grid, i);
+                        }
                         card.rebuild(grid.rows[i][0].as_deref().unwrap_or("null"));
                         ui.ctx().request_repaint();
                         continue;
@@ -351,7 +373,7 @@ impl Documents {
                         vec2((width - 48.).max(1.), LINE),
                     );
                     if n == 0 {
-                        row.max.x = copy.left() - if changed { 100. } else { 6. };
+                        row.max.x = copy.left() - if changed || can_delete { 90. } else { 6. };
                     }
                     if row.width() > 265. {
                         row.max.x -= 85.;
@@ -380,7 +402,12 @@ impl Documents {
                         edit.input(ui, grid, field_rect, i, 0, &f.path);
                         continue;
                     }
-                    if n > 0 && f.depth == 0 && f.kind != Kind::More && grid.target.is_some() {
+                    if !deleted
+                        && n > 0
+                        && f.depth == 0
+                        && f.kind != Kind::More
+                        && grid.target.is_some()
+                    {
                         let gutter = Rect::from_min_max(
                             pos2(rect.left() + 1., row.top()),
                             row.right_bottom(),

@@ -31,6 +31,19 @@ pub enum Engine {
     TDengine,
 }
 use Engine::*;
+fn new_profile_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    // Consecutive profiles can share a clock tick. Keep the existing hex format
+    // while reserving distinct session keys even if the clock moves backwards.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    NEXT.fetch_max(now, Ordering::Relaxed);
+    format!("{:x}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
 impl Engine {
     pub fn title(self) -> &'static str {
         match self {
@@ -48,13 +61,7 @@ impl Engine {
             TDengine => (6041, "root"),
         };
         Profile {
-            id: format!(
-                "{:x}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ),
+            id: new_profile_id(),
             engine: self,
             name: self.title().into(),
             cluster: Default::default(),
@@ -648,4 +655,17 @@ pub fn save_shortcut(value: &crate::shortcut::Bindings) -> Result<()> {
     private_dir(dir)?;
     ensure!(!dir.is_symlink(), "配置目录不能是符号链接");
     atomic_write(&path, &serde_json::to_vec(&value)?)
+}
+
+#[test]
+fn profiles_created_in_quick_succession_have_distinct_ids() {
+    let mut ids = std::collections::HashSet::new();
+    for engine in [Postgres, ClickHouse, MongoDB, TDengine]
+        .into_iter()
+        .cycle()
+        .take(1024)
+    {
+        let id = engine.new_profile().id;
+        assert!(ids.insert(id.clone()), "duplicate connection id {id}");
+    }
 }

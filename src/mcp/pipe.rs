@@ -60,20 +60,36 @@ pub(super) fn exchange(args: &Value) -> Result<Vec<u8>> {
 async fn exclusive_local_pipe_preserves_permissions() -> Result<()> {
     let mut listener = Listener::bind()?;
     assert!(Listener::bind().is_err());
-    let server = tokio::spawn(async move {
-        let pipe = listener.accept().await?;
-        serve(
-            pipe,
-            Registry::default(),
-            Policy::for_tests(Permissions::default()),
-        )
-        .await
-    });
-    let reply =
-        tokio::task::spawn_blocking(|| exchange(&json!({"name":"oce_delete","arguments":{}})))
-            .await??;
-    server.await??;
-    let message: Value = serde_json::from_slice(&reply)?;
-    assert!(message["error"].as_str().unwrap().contains("未授权"));
+    // A granted tool must still resolve its database through the live registry.
+    let grants = Permissions {
+        query: false,
+        batch: false,
+        insert: true,
+        update: true,
+        delete: true,
+        ..Default::default()
+    };
+    for name in [
+        "oce_delete",
+        "oce_insert_many",
+        "oce_update_many",
+        "oce_delete_many",
+    ] {
+        for (permissions, expected) in [
+            (Permissions::default(), "此操作未授权"),
+            (grants, "连接未授权或已断开"),
+        ] {
+            let client = tokio::task::spawn_blocking(move || {
+                exchange(&json!({"name":name,"arguments":{"connection":"missing"}}))
+            });
+            let pipe = timeout(Duration::from_secs(5), listener.accept()).await??;
+            serve(pipe, Registry::default(), Policy::for_tests(permissions)).await?;
+            let message: Value = serde_json::from_slice(&client.await??)?;
+            assert!(
+                message["error"].as_str().unwrap().contains(expected),
+                "{name}: {message}"
+            );
+        }
+    }
     Ok(())
 }

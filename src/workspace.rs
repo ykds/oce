@@ -656,9 +656,16 @@ fn fill_short_rows_and_scroll_wide_results() {
     assert!(fit_columns(&[], 400.).is_empty());
 }
 
-pub fn connection_path(ui: &mut Ui, p: &Profile, room: f32) {
-    let path = format!("{}  /  {}  /  {}", p.name, p.addresses(), p.db);
-    let (r, response) = ui.allocate_exact_size(vec2(room, 26.), Sense::hover());
+pub fn connection_path(ui: &mut Ui, p: &Profile, table: Option<&str>, room: f32) {
+    let table = table.filter(|name| !name.is_empty());
+    let mut path = format!("{}  /  {}  /  {}", p.name, p.addresses(), p.db);
+    if let Some(name) = table {
+        path.push_str("  /  ");
+        path.push_str(name);
+    }
+    let (mut remaining, response) = ui.allocate_exact_size(vec2(room, 26.), Sense::hover());
+    let left = remaining.left();
+    response.on_hover_text(path);
     let name = if room > 320. {
         if p.cluster.extra.is_empty() {
             format!("{}   ›   {}", p.name, p.host)
@@ -668,31 +675,43 @@ pub fn connection_path(ui: &mut Ui, p: &Profile, room: f32) {
     } else {
         p.name.clone()
     };
-    let natural = ui
-        .painter()
-        .layout_no_wrap(name.clone(), FontId::proportional(13.), Color32::WHITE)
-        .size()
-        .x;
-    let (prefix, db) = r.split_left_right_at_x(r.left() + natural.min(room * 0.55));
-    caption(ui, prefix, &name, brand::muted(ui), 13.);
-    let mut suffix = db;
-    suffix.min.x += 10.;
-    ui.painter().text(
-        suffix.left_center(),
-        Align2::LEFT_CENTER,
-        "›",
-        FontId::proportional(13.),
-        brand::muted(ui),
-    );
-    suffix.min.x += 14.;
-    caption(
-        ui,
-        suffix,
-        &tab_title(ui, &p.db, suffix.width()),
-        ui.visuals().strong_text_color(),
-        14.,
-    );
-    response.on_hover_text(path);
+    let measure = |s: &str, size| {
+        ui.painter()
+            .layout_no_wrap(s.to_owned(), FontId::proportional(size), Color32::WHITE)
+            .size()
+            .x
+    };
+    let muted = brand::muted(ui);
+    if table.is_none() || room >= 180. {
+        let width = measure(&name, 13.).min(room * if table.is_some() { 0.4 } else { 0.55 });
+        let (prefix, rest) = remaining.split_left_right_at_x(remaining.left() + width);
+        caption(ui, prefix, &fit_title(ui, &name, width, 13.), muted, 13.);
+        remaining = rest;
+    }
+    for (index, label) in std::iter::once(p.db.as_str()).chain(table).enumerate() {
+        if remaining.left() > left {
+            remaining.min.x += 10.;
+            caption(ui, remaining, "›", muted, 13.);
+            remaining.min.x += 14.;
+        }
+        let width = if let Some(t) = table
+            && index == 0
+        {
+            let available = (remaining.width() - 24.).max(0.);
+            measure(label, 14.).min(available - measure(t, 14.).min(available * 0.55))
+        } else {
+            remaining.width()
+        };
+        let (segment, rest) = remaining.split_left_right_at_x(remaining.left() + width);
+        caption(
+            ui,
+            segment,
+            &tab_title(ui, label, width),
+            ui.visuals().strong_text_color(),
+            14.,
+        );
+        remaining = rest;
+    }
 }
 
 pub fn numeric_columns(grid: &Grid) -> Vec<bool> {
@@ -759,16 +778,22 @@ pub(super) fn render_result(ui: &mut Ui, t: &mut Tab) {
     let muted = brand::muted(ui);
     let line = Stroke::new(1_f32, muted.gamma_multiply(0.085));
     let mut row = |ui: &mut Ui, index: Option<usize>| {
+        let deleted = index.is_some_and(|i| t.edit.deleted(i));
+        let marker = if deleted {
+            ui.visuals().error_fg_color
+        } else {
+            blue
+        };
         let (rect, _) = ui.allocate_exact_size(vec2(full, ROW_HEIGHT), Sense::hover());
         if let Some(i) = index
             && t.edit.rows.contains_key(&i)
         {
             ui.painter()
-                .rect_filled(rect, 4., blue.gamma_multiply(0.09));
+                .rect_filled(rect, 4., marker.gamma_multiply(0.09));
             ui.painter().rect_filled(
                 Rect::from_center_size(rect.left_center() + vec2(2., 0.), vec2(3., 22.)),
                 2.,
-                blue,
+                marker,
             );
         }
         if index.is_none() {
@@ -788,9 +813,13 @@ pub(super) fn render_result(ui: &mut Ui, t: &mut Tab) {
         ui.painter().text(
             rect.left_center() + vec2(24., 0.),
             Align2::CENTER_CENTER,
-            index.map_or_else(|| "#".into(), |i| (i + 1).to_string()),
+            if deleted {
+                "待删".into()
+            } else {
+                index.map_or_else(|| "#".into(), |i| (i + 1).to_string())
+            },
             FontId::monospace(12.),
-            brand::muted(ui),
+            if deleted { marker } else { muted },
         );
         let mut left = rect.left() + ROW_NUMBER;
         for (j, &w) in widths.iter().enumerate() {
@@ -849,6 +878,7 @@ pub(super) fn render_result(ui: &mut Ui, t: &mut Tab) {
                 }
                 let mut undo = false;
                 let mut set_null = false;
+                let mut delete = false;
                 response.context_menu(|ui| {
                     if ui.button("复制").clicked() {
                         ui.ctx().copy_text(value.into());
@@ -867,20 +897,41 @@ pub(super) fn render_result(ui: &mut Ui, t: &mut Tab) {
                         }
                         return;
                     }
-                    if t.edit.rows.contains_key(&i) && ui.button("撤销本行修改").clicked() {
-                        undo = true;
+                    if t.edit.rows.contains_key(&i) {
+                        if ui
+                            .button(if deleted {
+                                "撤销删除"
+                            } else {
+                                "撤销本行修改"
+                            })
+                            .clicked()
+                        {
+                            undo = true;
+                            ui.close_menu();
+                        }
+                    } else if edit::Edit::can_delete(grid, t.p.engine, i)
+                        && ui
+                            .button(RichText::new("删除此行").color(ui.visuals().error_fg_color))
+                            .clicked()
+                    {
+                        delete = true;
                         ui.close_menu();
                     }
-                    if grid
-                        .target
-                        .as_ref()
-                        .is_some_and(|x| !x.keys.contains(&j) && !x.locked.contains(&j))
+                    if !deleted
+                        && grid
+                            .target
+                            .as_ref()
+                            .is_some_and(|x| !x.keys.contains(&j) && !x.locked.contains(&j))
                         && ui.button("设为 NULL").clicked()
                     {
                         set_null = true;
                         ui.close_menu();
                     }
                 });
+                if delete {
+                    t.edit.delete(grid, t.p.engine, i);
+                    continue;
+                }
                 if undo {
                     t.edit.undo(grid, i);
                     continue;
@@ -1181,21 +1232,35 @@ pub fn empty(ui: &mut Ui, title: &str, description: &str) {
     }
 }
 
-pub fn collection_badge(ui: &mut Ui, name: &str) {
-    let accent = brand::accent(ui);
-    let width = (ui
-        .painter()
-        .layout_no_wrap(name.to_owned(), FontId::proportional(13.), accent)
-        .size()
-        .x
-        + 40.)
-        .min(135.);
-    let (r, resp) = ui.allocate_exact_size(vec2(width, 26.), Sense::hover());
-    ui.painter().rect_filled(r, 7., accent.gamma_multiply(0.09));
-    brand::table_icon(ui, r.left_center() + vec2(14., 0.));
-    let mut label = r;
-    label.min.x += 27.;
-    label.max.x -= 8.;
-    caption(ui, label, &tab_title(ui, name, label.width()), accent, 13.);
-    resp.on_hover_text(format!("集合 · {name}"));
+#[test]
+fn table_follows_database_in_connection_path() {
+    let mut p = Postgres.new_profile();
+    p.name = "dev".into();
+    p.host = "192.168.194.29".into();
+    p.db = "vpp_balancing".into();
+    for room in [600., 150.] {
+        let frame = Context::default().run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                connection_path(ui, &p, Some("balance_task_devices"), room);
+            });
+        });
+        let labels: Vec<_> = frame
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some((t.galley.text(), t.pos.x, t.galley.size().x)),
+                _ => None,
+            })
+            .collect();
+        let [.., db, separator, table] = labels.as_slice() else {
+            panic!("missing path")
+        };
+        assert_eq!(separator.0, "›");
+        assert!((table.1 - db.1 - db.2 - 24.).abs() < 2.);
+        if room > 320. {
+            assert_eq!((db.0, table.0), ("vpp_balancing", "balance_task_devices"));
+        } else {
+            assert!(table.0.contains('…') && table.0.ends_with('s'));
+        }
+    }
 }

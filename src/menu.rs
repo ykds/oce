@@ -553,7 +553,7 @@ fn permission_group(ui: &mut Ui, draft: &mut mcp::Permissions, read: bool) {
                     }
                 });
             if !read {
-                let note = "SQL 更新和删除影响所有匹配行，MongoDB 仅操作一条。\nTDengine 写入相同时间戳时可能覆盖原记录。";
+                let note = "授权包含批量写入。批量更新和删除会影响所有匹配记录。\nTDengine 写入相同时间戳时可能覆盖原记录。";
                 ui.label(RichText::new(note).size(12.).color(muted));
             }
         });

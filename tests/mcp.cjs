@@ -46,11 +46,15 @@ module.exports = async function checkMcp(i, calls, ports) {
       const enabled=i===6||i===8;
       const tools=(await rpc("tools/list")).tools;
       assert.equal(tools.some(t=>t.name==="oce_insert"),enabled);
+      assert.equal(tools.some(t=>t.name==="oce_insert_many"),enabled);
+      assert.equal(tools.some(t=>t.name==="oce_update_many"||t.name==="oce_delete_many"),false);
       assert.equal(tools.some(t=>t.name==="oce_batch"),!enabled);
       assert.equal(tools.some(t=>t.name==="oce_query"),!enabled);
       const args={connection:"default",table:"devices"};
       const before=calls.length;
       await call("oce_delete",{...args,filter:{id:1}},true);
+      await call("oce_delete_many",{...args,filter:{id:{$in:[1,2]}}},true);
+      await call("oce_update_many",{...args,filter:{id:1},values:{id:2}},true);
       await call("oce_update",{...args,filter:{id:1},values:{id:2}},true);
       if(enabled){
         assert.equal(tools.find(t=>t.name==="oce_insert").annotations.readOnlyHint,false);
@@ -58,10 +62,11 @@ module.exports = async function checkMcp(i, calls, ports) {
         await call("oce_batch",{connection:"default",queries:[{table:"devices"}]},true);
       }
       await call("oce_insert",{...args,values:{id:1}},!enabled);
-      assert.deepEqual(calls.slice(before),enabled?["INSERT INTO `devices` (`id`) VALUES (1)"]:[]);
+      await call("oce_insert_many",{...args,rows:[{id:2},{id:3}]},!enabled);
+      assert.deepEqual(calls.slice(before),enabled?["INSERT INTO `devices` (`id`) VALUES (1)","INSERT INTO `devices` (`id`) VALUES (2), (3)"]:[]);
       return;
     }
-    assert.deepEqual((await rpc("tools/list")).tools.map(t=>t.name).sort(),["oce_batch","oce_connections","oce_describe","oce_query","oce_tables"]);
+    assert.deepEqual((await rpc("tools/list")).tools.map(t=>t.name).sort(),["oce_batch","oce_connections","oce_describe","oce_favorites","oce_query","oce_run_favorite","oce_tables"]);
     const {connections}=await call("oce_connections");
     assert.equal(connections.length,1);
     assert.deepEqual(Object.keys(connections[0]).sort(),["alias","connection","database","engine","name"]);

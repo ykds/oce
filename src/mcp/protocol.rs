@@ -69,31 +69,57 @@ fn tools(permissions: Permissions) -> Value {
         ),
     ];
     let fields = json!({"type":"object","minProperties":1,"additionalProperties":true});
-    for (name, description) in [
+    let array = |items: &Value| json!({"type":"array","minItems":1,"maxItems":write::MAX_BATCH,"items":items});
+    let update = json!({"type":"object","properties":{"filter":fields,"values":fields},
+        "required":["filter","values"],"additionalProperties":false});
+    for (name, description, args) in [
         (
             "oce_insert",
             "插入一条记录。values 为字段和值。TDengine 同一时间戳可能覆盖已有数据。",
+            json!({"values":fields}),
         ),
         (
             "oce_update",
             "按非空 filter 等值条件更新 values 字段。SQL 更新所有匹配记录，MongoDB 更新一条。",
+            json!({"filter":fields,"values":fields}),
         ),
         (
             "oce_delete",
             "按非空 filter 等值条件删除。SQL 删除所有匹配记录，MongoDB 删除一条。",
+            json!({"filter":fields}),
+        ),
+        (
+            "oce_insert_many",
+            "向同一表插入 1 到 100 条 rows。SQL 各行字段须一致。TDengine 同一时间戳可能覆盖原值。失败可能已部分写入。",
+            json!({"rows":array(&fields)}),
+        ),
+        (
+            "oce_update_many",
+            "传 filter 和 values 统一更新，或传 1 到 100 项 updates 按顺序更新，遇错停止，不回滚。非空 filter 支持等值和 $in，影响全部匹配记录。",
+            json!({"filter":fields,"values":fields,"updates":array(&update)}),
+        ),
+        (
+            "oce_delete_many",
+            "删除所有匹配记录。非空 filter 支持等值和 $in，例如 {\"id\":{\"$in\":[1,2]}}，最多 100 个候选值。",
+            json!({"filter":fields}),
         ),
     ] {
         let mut props = json!({"connection":conn,"table":table,"schema":schema});
         let mut required = vec!["connection", "table"];
-        if name != "oce_insert" {
-            props["filter"] = fields.clone();
-            required.push("filter");
-        }
-        if name != "oce_delete" {
-            props["values"] = fields.clone();
-            required.push("values");
+        for (key, field) in args.as_object().unwrap() {
+            props[key] = field.clone();
+            if name != "oce_update_many" {
+                required.push(key);
+            }
         }
         let mut entry = tool(name, description, props, required);
+        if name == "oce_update_many" {
+            let schema = &mut entry["inputSchema"];
+            schema["if"] = json!({"required":["updates"]});
+            schema["then"] =
+                json!({"not":{"anyOf":[{"required":["filter"]},{"required":["values"]}]}});
+            schema["else"] = json!({"required":["filter","values"]});
+        }
         entry["annotations"] =
             json!({"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false});
         list.push(entry);
@@ -212,6 +238,59 @@ pub fn stdio() -> std::io::Result<()> {
         if let Some(v) = answer {
             writeln!(out, "{v}")?;
             out.flush()?
+        }
+    }
+}
+
+#[test]
+fn many_tools_follow_individual_write_grants() {
+    for (operation, grant) in [
+        (
+            "insert",
+            Permissions {
+                insert: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "update",
+            Permissions {
+                update: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "delete",
+            Permissions {
+                delete: true,
+                ..Default::default()
+            },
+        ),
+    ] {
+        let permissions = Permissions {
+            query: false,
+            batch: false,
+            ..grant
+        };
+        let list = tools(permissions);
+        for verb in ["insert", "update", "delete"] {
+            let name = format!("oce_{verb}_many");
+            assert!(!Permissions::default().allows(&name));
+            let entry = list["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == name);
+            assert_eq!(entry.is_some(), verb == operation, "{name}");
+            if let Some(t) = entry {
+                assert_eq!(t["annotations"]["readOnlyHint"], false);
+                assert_eq!(t["annotations"]["destructiveHint"], true);
+                assert_eq!(t["inputSchema"]["additionalProperties"], false);
+                let required = t["inputSchema"]["required"].as_array().unwrap();
+                assert!(
+                    required.contains(&json!("connection")) && required.contains(&json!("table"))
+                );
+            }
         }
     }
 }

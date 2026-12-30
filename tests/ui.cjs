@@ -56,7 +56,20 @@ const wait=ms=>new Promise(r=>setTimeout(r,ms));
    return;
  }
  if(process.env.TD_CHECK){
- const names=body==="SHOW TABLES"?[["devices"]]:body==="SHOW STABLES"?[]:null;
+ if(process.env.TD_SAVE_CHECK && body==="SELECT 42 AS answer"){
+   res.end(JSON.stringify({code:0,column_meta:[["answer","INT",4]],data:[[42]]}));
+   return;
+ }
+ if(process.env.TD_SAVE_CHECK && body.includes("FROM information_schema.ins_stables")){
+   if(process.env.TD_SAVE_CHECK==="delay")releaseRefresh=()=>res.end(JSON.stringify({code:0,data:[["meters"]]}));
+   else {res.writeHead(503);res.end("catalog unavailable")}
+   return;
+ }
+ const tables=process.env.TD_CATALOG_CHECK
+   ? Array.from({length:Math.min(201,237-offset)},(_,i)=>["meter_"+(offset+i)])
+   : [["devices"]];
+ const names=body.includes("FROM information_schema.ins_tables")?tables:
+   body.includes("FROM information_schema.ins_stables")?(process.env.TD_CATALOG_CHECK?[["meters"]]:[["devices"]]):null;
  res.end(JSON.stringify({code:0,column_meta:names?[["name"]]:[["id"],["name"]],data:names??data.slice(2)}));return;
  }
  const finish=()=>res.end(rows.map(r=>JSON.stringify(r)).join("\n")+"\n");
@@ -268,6 +281,15 @@ const wait=ms=>new Promise(r=>setTimeout(r,ms));
    assert(!fs.existsSync(root+"/.config/opencode/opencode.json"));
    assert(!fs.existsSync(root+"/Library/Application Support/Code/User/mcp.json"));
  }
+ if(process.env.TD_SAVE_CHECK && i===2){
+   assert.equal(calls[0],"SELECT SERVER_VERSION()");
+   assert.match(calls[1],/FROM information_schema.ins_stables/);
+ }
+ if(process.env.TD_CATALOG_CHECK){
+   assert.equal(calls.length,[0,2,3,4][i]);
+   if(i===1)assert.match(calls[1],/ins_stables .*ORDER BY stable_name LIMIT 201 OFFSET 0$/);
+   if(i===3)assert.deepEqual(calls.slice(2).map(q=>q.match(/ins_tables .*ORDER BY table_name LIMIT 201 OFFSET (\d+)$/)?.[1]),["0","200"]);
+ }
  if(process.env.MCP_CHECK)await require("./mcp.cjs")(i,calls,ports);
  if((process.env.PAGE_CHECK||process.env.MONGO_CHECK)&&i===2)assert.equal(calls.length,process.env.TD_CHECK?2:1,"opening a table must only create a tab");
  if(process.env.EDIT_CHECK && i>=3){
@@ -397,5 +419,10 @@ const wait=ms=>new Promise(r=>setTimeout(r,ms));
  assert(calls[1].includes("SELECT\n    column_name,")&&calls[1].includes("\nFROM information_schema.columns\nWHERE table_schema = 'public'\n  AND table_name = 'devices'\nORDER BY ordinal_position"));
  }
  if(process.env.SCHEMA_CHECK)assert(calls.includes('SELECT *\nFROM "audit"."devices"\nLIMIT 201 OFFSET 0'));
+ if(process.env.TD_SAVE_CHECK){
+   assert.equal(calls.length,3,JSON.stringify(calls));
+   assert.match(calls[2],/^SELECT 42 AS answer/);
+   if(process.env.TD_SAVE_CHECK==="delay")releaseRefresh();
+ }
  console.log(calls,targets);if(process.env.TARGETS)assert.equal(targets.map(x=>x??"-").join(","),process.env.TARGETS);if(process.env.CHECK)assert(calls.some(q=>q.startsWith("SELECT *\nFROM")&&q.endsWith("LIMIT 201 OFFSET 0"))); }finally{server.close();fs.writeFileSync(".tools/action","quit");await browser?.close();await wait(600);if(app.exitCode===null)app.kill();if(process.env.FAVORITES_CHECK||process.env.QUICK_FAVORITES)fs.rmSync(favoritesFile,{force:true})}
 })().catch(e=>{console.error(e);process.exitCode=1})

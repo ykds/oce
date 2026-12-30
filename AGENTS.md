@@ -31,6 +31,8 @@ OCE 是使用 Rust 2024、eframe 和 wgpu 的桌面数据库工具。行为和�
 
 每次修改完成后都要重新打包，验证通过后再覆盖同一目标、同一格式的旧包，只保留最新版。macOS 本机每次都要生成 `dist/OCE.app` 和 `dist/OCE.dmg`，不按功能或日期另存副本。
 
+macOS 本机默认用 `codesign --force --sign -` 做 ad-hoc 临时签名，无需 Apple 签名证书。依次执行 `bash packaging/build.sh` 和 `bash packaging/dmg.sh`，严格校验签名、应用标识、资源和挂载后的镜像内容。验证通过后覆盖旧包，已有同架构 DMG 硬链接同步更新。仅在用户明确要求正式签名时指定 `OCE_SIGN_IDENTITY`，正式签名失败时不得自动降级。
+
 按改动范围选择检查。使用项目内 Rust 工具链时，在项目根目录的 macOS 终端执行以下命令设置当前会话。
 
 ```sh

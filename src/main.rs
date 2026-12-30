@@ -208,6 +208,18 @@ impl Tab {
         self.status.clear();
         self.error.clear();
     }
+    fn current_table(&self) -> Option<&str> {
+        if let Some(target) = &self.grid.target {
+            return Some(&target.table);
+        }
+        if let Some(page) = &self.page {
+            return sql::single_table(&page.query);
+        }
+        if let Some((query, _)) = &self.replay {
+            return sql::single_table(query);
+        }
+        sql::single_table(sql::current(&self.sql, self.selection.0))
+    }
     fn poll_result(&mut self) {
         if let Some((r, ms)) = poll(&mut self.job) {
             match r {
@@ -613,7 +625,7 @@ impl App {
         if let Some((r, ms)) = poll(&mut self.test) {
             let saving = std::mem::take(&mut self.saving);
             match r {
-                Ok(grid) if saving => match self.commit_verified(&p, grid) {
+                Ok(grid) if saving => match self.commit_verified(c, &p, grid) {
                     Ok(()) => {
                         self.login = None;
                         self.resume_favorite(c, &p);
@@ -744,14 +756,14 @@ impl App {
                             Err(e) => self.profile_error(e),
                             Ok(()) => {
                                 self.notice = "测试中…".into();
-                                let query = db::catalog(&candidate);
+                                let (query, request) = db::verification(&candidate);
                                 self.test = Some(start(
                                     &self.rt,
                                     c,
                                     candidate,
                                     query,
                                     String::new(),
-                                    db::Request::Catalog,
+                                    request,
                                 ));
                             }
                         }
@@ -1062,11 +1074,16 @@ impl App {
                     ui.set_height(31.);
                     ui.add(self.brand.logo(t.p.engine, 18.));
                     let mongo = t.p.engine == MongoDB;
-                    let room = (ui.available_width() - if mongo { 322. } else { 254. }).max(55.);
-                    workspace::connection_path(ui, &t.p, room);
-                    if mongo && t.source.is_some() {
-                        workspace::collection_badge(ui, &t.table);
-                    } else if mongo {
+                    let collection_input = mongo && t.source.is_none();
+                    let table = if mongo {
+                        (!collection_input).then_some(t.table.as_str())
+                    } else {
+                        t.current_table()
+                    };
+                    let reserved = if collection_input { 322. } else { 254. };
+                    let room = (ui.available_width() - reserved).max(55.);
+                    workspace::connection_path(ui, &t.p, table, room);
+                    if collection_input {
                         ui.add(
                             TextEdit::singleline(&mut t.table)
                                 .hint_text("集合名")
@@ -1324,7 +1341,7 @@ impl eframe::App for App {
         }
         self.exit.handle_request(c);
         self.menu_events(c);
-        self.poll_catalogs();
+        self.poll_catalogs(c);
         for t in &mut self.tabs {
             t.poll_result();
         }
@@ -1485,6 +1502,9 @@ fn opening_a_table_only_prepares_the_query() {
         let t = &app.tabs[app.idx];
         assert!(t.job.is_none() && t.status.is_empty());
         assert_eq!(t.table, "devices");
+        if engine != MongoDB {
+            assert!(t.current_table().unwrap().contains("devices"));
+        }
         assert!(paging::automatic(&t.p, &t.sql));
     }
 }

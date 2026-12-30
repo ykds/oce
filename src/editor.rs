@@ -58,6 +58,28 @@ fn token(src: &str) -> (&str, Kind) {
     (&src[..len], kind)
 }
 
+// Use the highlighter's token boundaries so comments and literals cannot change
+// the completion context. Only the statement up to the caret matters.
+pub fn completion_tokens<'a>(mut sql: &'a str, word: &str) -> Option<Vec<&'a str>> {
+    let mut tokens = Vec::new();
+    while !sql.is_empty() {
+        let (part, kind) = token(sql);
+        sql = &sql[part.len()..];
+        if sql.is_empty() {
+            return (!word.is_empty()
+                && part == word
+                && matches!(kind, Kind::Plain | Kind::Keyword))
+            .then_some(tokens);
+        }
+        if part == ";" {
+            tokens.clear();
+        } else if kind != Kind::Comment && !part.trim().is_empty() {
+            tokens.push(part);
+        }
+    }
+    None
+}
+
 pub fn highlight(ui: &Ui, mut src: &str, width: f32) -> std::sync::Arc<Galley> {
     let dark = ui.visuals().dark_mode;
     let mut job = text::LayoutJob::default();
