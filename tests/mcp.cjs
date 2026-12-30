@@ -66,7 +66,7 @@ module.exports = async function checkMcp(i, calls, ports) {
       assert.deepEqual(calls.slice(before),enabled?["INSERT INTO `devices` (`id`) VALUES (1)","INSERT INTO `devices` (`id`) VALUES (2), (3)"]:[]);
       return;
     }
-    assert.deepEqual((await rpc("tools/list")).tools.map(t=>t.name).sort(),["oce_batch","oce_connections","oce_describe","oce_query","oce_tables"]);
+    assert.deepEqual((await rpc("tools/list")).tools.map(t=>t.name).sort(),["oce_batch","oce_connections","oce_describe","oce_favorites","oce_query","oce_run_favorite","oce_tables"]);
     const {connections}=await call("oce_connections");
     assert.equal(connections.length,1);
     assert.deepEqual(Object.keys(connections[0]).sort(),["alias","connection","database","engine","name"]);
