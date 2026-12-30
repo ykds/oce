@@ -102,6 +102,78 @@ mod tests {
         assert_eq!(csv(None), "");
     }
     #[test]
+    fn completion_matches_ordered_table_fragments() {
+        let tables = [("public".into(), "vpp_test_device".into())];
+        for input in ["vpp", "test", "device", "VPP_device", "test_dev", "est"] {
+            assert_eq!(
+                suggest(&format!("select * from {input}"), &tables, &[]),
+                ["vpp_test_device"],
+                "{input}"
+            );
+        }
+        assert!(suggest("select * from device_vpp", &tables, &[]).is_empty());
+        assert_eq!(
+            suggest("select x, y from /* source */ vpp_device", &tables, &[]),
+            ["vpp_test_device"]
+        );
+    }
+
+    #[test]
+    fn completion_limits_after_ranking_and_respects_schema() {
+        let mut tables: Vec<_> = (0..10)
+            .map(|n| ("archive".into(), format!("abc_device_{n}")))
+            .collect();
+        tables.extend([
+            ("public".into(), "device_status".into()),
+            ("public".into(), "vpp_test_device".into()),
+            ("information_schema".into(), "device_info".into()),
+        ]);
+        let matches = suggest("select * from t join dev", &tables, &[]);
+        assert_eq!(matches.len(), 6);
+        assert_eq!(matches[0], "device_status");
+        assert!(!matches.iter().any(|s| s == "device_info"));
+        assert_eq!(
+            suggest("select * from public.device", &tables, &[]),
+            ["device_status", "vpp_test_device"]
+        );
+        assert_eq!(
+            suggest("select * from information_schema.dev", &tables, &[]),
+            ["device_info"]
+        );
+    }
+
+    #[test]
+    fn completion_limits_candidates_to_sql_context() {
+        let tables = [
+            ("information_schema".into(), "udt_privileges".into()),
+            ("public".into(), "users".into()),
+        ];
+        let cols = ["user_id".into(), "updated_at".into()];
+        for sql in [
+            "select * from t where u",
+            "select * from t where t.u",
+            "select * from t order by u",
+            "select * from t join users u on u.u",
+        ] {
+            assert_eq!(suggest(sql, &tables, &cols), cols, "{sql}");
+        }
+        for sql in [
+            "select * from t where u",
+            "select * from t -- u",
+            "select 'u",
+            "select * from t /* u",
+        ] {
+            assert!(suggest(sql, &tables, &[]).is_empty(), "{sql}");
+        }
+        assert_eq!(suggest("select * from t wh", &tables, &cols), ["WHERE"]);
+        assert_eq!(
+            suggest("select * from t where user_id is n", &tables, &cols),
+            ["NOT", "NULL"]
+        );
+        assert_eq!(suggest("select * from t; up", &tables, &cols), ["UPDATE"]);
+    }
+
+    #[test]
     fn completion() {
         assert!(suggest("sel", &[], &[]).contains(&"SELECT".into()));
         assert!(
@@ -463,39 +535,163 @@ fn prefix(s: &str) -> &str {
         .next()
         .unwrap_or("")
 }
-fn suggest(s: &str, objects: &[(String, String)], cols: &[String]) -> Vec<String> {
-    let word = prefix(s);
-    let before = &s[..s.len() - word.len()];
-    let table = before.split_whitespace().next_back().is_some_and(|w| {
-        ["from", "join", "into", "update", "table"].contains(&w.to_ascii_lowercase().as_str())
-    });
-    let mut list = Vec::new();
-    let lower = word.to_lowercase();
-    let mut add = |s: &str| {
-        if s.to_lowercase().starts_with(&lower)
-            && !s.eq_ignore_ascii_case(word)
-            && !list.iter().any(|v| v == s)
-        {
-            list.push(s.to_owned());
+const MAX_SUGGESTIONS: usize = 6;
+
+fn table_rank(name: &str, input: &str) -> Option<u8> {
+    if name.starts_with(input) {
+        return Some(0);
+    }
+    if name.split('_').any(|part| part.starts_with(input)) {
+        return Some(1);
+    }
+    if name.contains(input) {
+        return Some(2);
+    }
+    // Each typed fragment starts a later segment, skipping intervening words.
+    if !input.contains('_') {
+        return None;
+    }
+    let mut parts = name.split('_');
+    if input
+        .split('_')
+        .all(|s| !s.is_empty() && parts.any(|part| part.starts_with(s)))
+    {
+        return Some(3);
+    }
+    None
+}
+
+fn table_options(objects: &[(String, String)], schema: Option<&str>, input: &str) -> Vec<String> {
+    let mut best = Vec::new();
+    let mut add = |name: &str, rank: u8| {
+        let score = (rank, name.len());
+        let pos = best.partition_point(|(key, _)| *key <= score);
+        if pos < MAX_SUGGESTIONS && !best.iter().any(|(_, s)| s == name) {
+            best.insert(pos, (score, name.to_owned()));
+            best.truncate(MAX_SUGGESTIONS);
         }
-        list.len() >= 6
     };
-    if !table {
-        for col in cols {
-            if add(col) {
-                return list;
+    for (owner, name) in objects {
+        if let Some(schema) = schema {
+            if !owner.eq_ignore_ascii_case(schema) {
+                continue;
+            }
+        } else {
+            if owner == "information_schema" || owner.starts_with("pg_") {
+                continue;
+            }
+            if !owner.is_empty()
+                && owner.to_lowercase().starts_with(input)
+                && !owner.eq_ignore_ascii_case(input)
+            {
+                add(owner, 1);
             }
         }
-        let keywords = "SELECT FROM WHERE ORDER BY GROUP HAVING LIMIT OFFSET JOIN LEFT INNER ON AS DISTINCT COUNT SUM AVG MAX MIN AND OR NOT NULL IS IN LIKE BETWEEN DESC ASC CASE WHEN THEN ELSE END WITH UNION ALL INSERT INTO VALUES UPDATE SET DELETE";
-        for kw in keywords.split_whitespace() {
-            if add(kw) {
-                return list;
-            }
+        let lower = name.to_lowercase();
+        if lower != input
+            && let Some(rank) = table_rank(&lower, input)
+        {
+            add(name, rank);
         }
     }
-    for (schema, name) in objects {
-        if (!schema.is_empty() && add(schema)) || add(name) {
-            break;
+    best.into_iter().map(|(_, s)| s).collect()
+}
+
+fn suggest(s: &str, objects: &[(String, String)], cols: &[String]) -> Vec<String> {
+    let word = prefix(s);
+    let Some(tokens) = editor::completion_tokens(s, word) else {
+        return vec![];
+    };
+    let lower = word.to_lowercase();
+    let (context, schema) = match tokens.as_slice() {
+        [before @ .., owner, "."] => (before, Some(owner.trim_matches(['"', '`']))),
+        _ => (tokens.as_slice(), None),
+    };
+    let prev = context.last().copied().unwrap_or("").to_ascii_uppercase();
+    let clause = context
+        .iter()
+        .rev()
+        .find_map(|s| {
+            let key = s.to_ascii_uppercase();
+            matches!(
+                key.as_str(),
+                "SELECT"
+                    | "FROM"
+                    | "WHERE"
+                    | "HAVING"
+                    | "ON"
+                    | "SET"
+                    | "ORDER"
+                    | "GROUP"
+                    | "JOIN"
+                    | "VALUES"
+                    | "LIMIT"
+                    | "RETURNING"
+            )
+            .then_some(key)
+        })
+        .unwrap_or_default();
+    if matches!(
+        prev.as_str(),
+        "FROM" | "JOIN" | "INTO" | "UPDATE" | "TABLE" | "DESCRIBE"
+    ) || prev == "," && matches!(clause.as_str(), "FROM" | "JOIN")
+    {
+        return table_options(objects, schema, &lower);
+    }
+    let (columns, keywords) = match prev.as_str() {
+        _ if schema.is_some() => (true, ""),
+        "" => (
+            false,
+            "SELECT WITH INSERT UPDATE DELETE CREATE ALTER DROP SHOW DESCRIBE",
+        ),
+        "UNION" => (false, "ALL SELECT"),
+        "ALL" => (false, "SELECT"),
+        "INSERT" => (false, "INTO"),
+        "DELETE" => (false, "FROM"),
+        "CREATE" | "ALTER" | "DROP" => (false, "TABLE"),
+        "ORDER" | "GROUP" => (false, "BY"),
+        "LEFT" | "RIGHT" | "INNER" | "FULL" => (false, "JOIN"),
+        "IS" => (false, "NOT NULL TRUE FALSE"),
+        "NOT"
+            if context
+                .iter()
+                .rev()
+                .nth(1)
+                .is_some_and(|s| s.eq_ignore_ascii_case("IS")) =>
+        {
+            (false, "NULL TRUE FALSE")
+        }
+        "NOT" => (true, "IN LIKE BETWEEN EXISTS"),
+        "SELECT" | "DISTINCT" | "RETURNING" => (true, "DISTINCT COUNT SUM AVG MAX MIN CASE"),
+        "WHERE" | "HAVING" | "ON" | "AND" | "OR" | "WHEN" => (true, "NOT EXISTS"),
+        "(" => (true, "SELECT"),
+        "BY" | "SET" | "," => (true, ""),
+        "=" | "<" | ">" | "VALUES" => (true, "NULL TRUE FALSE"),
+        _ => match clause.as_str() {
+            "SELECT" => (false, "FROM AS"),
+            "FROM" | "JOIN" => (
+                false,
+                "WHERE JOIN LEFT RIGHT INNER FULL ON AS ORDER GROUP LIMIT UNION",
+            ),
+            "WHERE" | "HAVING" | "ON" => (false, "AND OR IS NOT IN LIKE BETWEEN ORDER GROUP LIMIT"),
+            "ORDER" | "GROUP" => (false, "ASC DESC HAVING ORDER LIMIT"),
+            "LIMIT" => (false, "OFFSET"),
+            _ => (false, "SET VALUES WHERE AS"),
+        },
+    };
+    let mut list = vec![];
+    let cols = if columns { cols } else { &[] };
+    for candidate in cols
+        .iter()
+        .map(String::as_str)
+        .chain(keywords.split_whitespace())
+    {
+        let name = candidate.to_lowercase();
+        if name != lower && name.starts_with(&lower) && !list.iter().any(|s| s == candidate) {
+            list.push(candidate.to_owned());
+            if list.len() == MAX_SUGGESTIONS {
+                break;
+            }
         }
     }
     list
@@ -558,7 +754,6 @@ impl Complete {
             if word.is_empty()
                 || word.starts_with(|c: char| c.is_ascii_digit())
                 || sql.trim_start().starts_with("@query")
-                || !before.matches('\'').count().is_multiple_of(2)
             {
                 return;
             }
@@ -568,12 +763,30 @@ impl Complete {
         if self.options.is_empty() {
             return;
         }
-        let at = out.galley_pos + out.galley.pos_from_cursor(&caret).left_bottom().to_vec2();
+        let mut at = out.galley_pos + out.galley.pos_from_cursor(&caret).left_bottom().to_vec2();
+        let screen = ui.ctx().screen_rect();
+        let font = TextStyle::Button.resolve(ui.style());
+        let width = self
+            .options
+            .iter()
+            .map(|s| {
+                ui.painter()
+                    .layout_no_wrap(s.clone(), font.clone(), Color32::WHITE)
+                    .size()
+                    .x
+                    + 28.
+            })
+            .fold(160_f32, f32::max)
+            .min(380.)
+            .min((screen.width() - 28.).max(1.));
+        at.x = at.x.min(screen.right() - width - 20.).max(screen.left());
         Area::new(out.response.id.with("complete"))
             .order(Order::Foreground)
             .fixed_pos(at)
             .show(ui.ctx(), |ui| {
                 Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.style_mut().wrap_mode = Some(TextWrapMode::Truncate);
                     for (i, item) in self.options.iter().enumerate() {
                         if ui.selectable_label(i == self.index, item).clicked() {
                             self.index = i;
@@ -629,37 +842,50 @@ fn json_export_preserves_duplicate_names_nulls_and_page_boundaries() {
 }
 #[test]
 fn tab_completes_in_editor_without_running_query() {
-    let c = Context::default();
-    let mut state = Complete::default();
-    let mut sql = String::new();
-    for events in [
-        vec![],
-        vec![Event::Text("sel".into())],
-        vec![Event::Key {
-            key: Key::Tab,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::NONE,
-        }],
+    for (input, expected) in [
+        ("sel", "SELECT"),
+        (
+            "select * from public.vpp_device",
+            "select * from public.vpp_test_device",
+        ),
+        ("select * from 设备", "select * from 业务_设备表"),
     ] {
-        let _ = c.run(
-            RawInput {
-                events,
-                ..Default::default()
-            },
-            |ctx| {
-                CentralPanel::default().show(ctx, |ui| {
-                    state.keys(ui);
-                    let mut out = TextEdit::multiline(&mut sql).code_editor().show(ui);
-                    out.response.request_focus();
-                    state.show(ui, &mut out, &mut sql, &[], &[]);
-                });
-            },
-        );
+        let objects = [
+            ("public".into(), "vpp_test_device".into()),
+            ("public".into(), "业务_设备表".into()),
+        ];
+        let c = Context::default();
+        let mut state = Complete::default();
+        let mut sql = String::new();
+        for events in [
+            vec![],
+            vec![Event::Text(input.into())],
+            vec![Event::Key {
+                key: Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        ] {
+            let _ = c.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        state.keys(ui);
+                        let mut out = TextEdit::multiline(&mut sql).code_editor().show(ui);
+                        out.response.request_focus();
+                        state.show(ui, &mut out, &mut sql, &objects, &[]);
+                    });
+                },
+            );
+        }
+        assert_eq!(sql, expected);
+        assert!(!state.active());
     }
-    assert_eq!(sql, "SELECT");
-    assert!(!state.active());
 }
 
 #[test]

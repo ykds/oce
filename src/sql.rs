@@ -102,6 +102,58 @@ pub fn pageable(source: &str) -> bool {
     read_query(source, true)
 }
 pub fn read_query(source: &str, paginate: bool) -> bool {
+    scan_query(source, paginate, |_, _| {})
+}
+
+// Display hint only. Write targets always come from database metadata.
+pub fn single_table(source: &str) -> Option<&str> {
+    let mut table = None;
+    let mut ambiguous = false;
+    let valid = scan_query(source, false, |word, rest| match word {
+        "FROM" if table.is_none() => table = Some(rest.trim_start()),
+        "WITH" | "FROM" | "JOIN" | "UNION" | "INTERSECT" | "EXCEPT" => ambiguous = true,
+        "," if table.is_some() => ambiguous = true,
+        _ => {}
+    });
+    if !valid || ambiguous {
+        return None;
+    }
+    let name = table?;
+    let mut rest = name;
+    loop {
+        let first = rest.chars().next()?;
+        if matches!(first, '"' | '`') {
+            rest = &rest[1..];
+            loop {
+                rest = &rest[rest.find(first)? + 1..];
+                if let Some(next) = rest.strip_prefix(first) {
+                    rest = next;
+                } else {
+                    break;
+                }
+            }
+        } else {
+            let n = rest
+                .find(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '$'))
+                .unwrap_or(rest.len());
+            if n == 0 {
+                return None;
+            }
+            rest = &rest[n..];
+        }
+        if let Some(next) = rest.strip_prefix('.') {
+            rest = next;
+        } else {
+            break;
+        }
+    }
+    if rest.trim_start().starts_with(['(', '.']) {
+        return None;
+    }
+    Some(&name[..name.len() - rest.len()])
+}
+
+fn scan_query<'a>(source: &'a str, paginate: bool, mut outer: impl FnMut(&str, &'a str)) -> bool {
     let mut s = source.trim().trim_end_matches(';').trim_end();
     let (mut depth, mut started, mut select, mut from) = (0usize, false, false, false);
     while !s.is_empty() {
@@ -132,6 +184,9 @@ pub fn read_query(source: &str, paginate: bool) -> bool {
                     return false;
                 }
                 started = true;
+                if depth == 0 {
+                    outer(&word, &s[end..]);
+                }
                 match word.as_str() {
                     "UPDATE" | "INSERT" | "DELETE" | "MERGE" | "INTO" => return false,
                     "LIMIT" | "OFFSET" | "FETCH" | "FORMAT" | "SETTINGS" | "FOR" | "SLIMIT"
@@ -170,6 +225,7 @@ pub fn read_query(source: &str, paginate: bool) -> bool {
                         s = &s[ch.len_utf8()..];
                     }
                 },
+                ',' if depth == 0 => outer(",", s),
                 '(' => depth += 1,
                 ')' if depth > 0 => depth -= 1,
                 ')' | ';' => return false,
@@ -202,5 +258,25 @@ fn only_outer_read_queries_get_default_pages() {
         "select * from t for update",
     ] {
         assert!(!pageable(q), "{q}");
+    }
+}
+
+#[test]
+fn displayed_table_ignores_literals_and_ambiguous_queries() {
+    assert_eq!(
+        single_table("select 'from bad', id FROM \"a b\".\"设备\" where id=1"),
+        Some("\"a b\".\"设备\"")
+    );
+    assert_eq!(
+        single_table("SELECT * FROM `meters` LIMIT 2"),
+        Some("`meters`")
+    );
+    for q in [
+        "select * from a join b using (id)",
+        "select * from a,b",
+        "select * from (select * from a) t",
+        "select * from a union select * from b",
+    ] {
+        assert_eq!(single_table(q), None);
     }
 }
