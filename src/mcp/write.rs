@@ -1,8 +1,18 @@
-// Writes never accept free-form SQL or MongoDB operators.
+// Writes accept only structured fields and a restricted set of predicates.
 use super::*;
 use crate::db;
 use mongodb::bson::{Document, doc};
 use serde_json::Map;
+
+pub(super) const MAX_BATCH: usize = 100;
+
+fn scalar(v: &Value) -> bool {
+    v.is_string()
+        || v.is_number()
+        || v.is_boolean()
+        || v.as_object()
+            .is_some_and(|o| o.len() == 1 && v["$oid"].is_string())
+}
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -17,6 +27,8 @@ struct Change {
 }
 impl Change {
     fn parse(name: &str, params: Value) -> Result<Self> {
+        let many = name.ends_with("_many");
+        let name = name.strip_suffix("_many").unwrap_or(name);
         ensure!(
             matches!(name, "oce_insert" | "oce_update" | "oce_delete"),
             "未知写入操作"
@@ -49,18 +61,22 @@ impl Change {
             "表名或字段名无效"
         );
         for v in change.filter.values() {
-            ensure!(
-                v.is_string()
-                    || v.is_number()
-                    || v.is_boolean()
-                    || v.as_object()
-                        .is_some_and(|o| o.len() == 1 && v["$oid"].is_string()),
-                "filter 只接受非空标量等值条件或 MongoDB ObjectId"
-            );
+            if many && let Some(items) = in_list(v) {
+                ensure!(
+                    (1..=MAX_BATCH).contains(&items.len()) && items.iter().all(scalar),
+                    "$in 需要 1 到 {MAX_BATCH} 个标量或 MongoDB ObjectId"
+                );
+            } else {
+                ensure!(
+                    scalar(v),
+                    "filter 只接受标量等值条件或 MongoDB ObjectId，批量工具另支持 $in"
+                );
+            }
         }
         Ok(change)
     }
     fn sql(&self, p: &Profile, name: &str) -> Result<String> {
+        let name = name.strip_suffix("_many").unwrap_or(name);
         let ident = |s: &str| {
             if p.engine == Postgres {
                 format!("\"{s}\"")
@@ -74,10 +90,6 @@ impl Change {
             format!("{}.{table}", ident(&self.schema))
         } else {
             table
-        };
-        let literal = |v: &Value| match v {
-            Value::Null => Ok("NULL".to_string()),
-            _ => query::literal(v),
         };
         let mut columns = vec![];
         let mut values = vec![];
@@ -94,7 +106,12 @@ impl Change {
         }
         let mut filters = vec![];
         for (k, v) in &self.filter {
-            filters.push(format!("{} = {}", ident(k), literal(v)?));
+            if let Some(items) = in_list(v) {
+                let list = items.iter().map(literal).collect::<Result<Vec<_>>>()?;
+                filters.push(format!("{} IN ({})", ident(k), list.join(", ")));
+            } else {
+                filters.push(format!("{} = {}", ident(k), literal(v)?));
+            }
         }
         let predicate = filters.join(" AND ");
         let ch = p.engine == ClickHouse;
@@ -121,74 +138,306 @@ impl Change {
     }
 }
 
+fn in_list(value: &Value) -> Option<&[Value]> {
+    let obj = value.as_object()?;
+    if obj.len() != 1 {
+        return None;
+    }
+    obj.get("$in")?.as_array().map(Vec::as_slice)
+}
+
+fn literal(v: &Value) -> Result<String> {
+    if v.is_null() {
+        Ok("NULL".into())
+    } else {
+        query::literal(v)
+    }
+}
+
+// Array items cannot select a different table, schema or connection.
+fn changes(name: &str, mut params: Value) -> Result<Vec<Change>> {
+    let key = match name {
+        "oce_insert_many" => "rows",
+        "oce_update_many" if params.get("updates").is_some() => "updates",
+        _ => return Ok(vec![Change::parse(name, params)?]),
+    };
+    let target = params
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("写入参数无效"))?;
+    let Some(Value::Array(items)) = target.remove(key) else {
+        bail!("{key} 应为数组")
+    };
+    ensure!(
+        (1..=MAX_BATCH).contains(&items.len()),
+        "每批 1 到 {MAX_BATCH} 项"
+    );
+    ensure!(
+        target
+            .keys()
+            .all(|k| matches!(k.as_str(), "table" | "schema")),
+        "批量参数不能混用"
+    );
+    let mut changes = Vec::with_capacity(items.len());
+    for (index, item) in items.into_iter().enumerate() {
+        let mut args = target.clone();
+        if key == "rows" {
+            args.insert("values".into(), item);
+        } else {
+            let Value::Object(fields) = item else {
+                bail!("updates[{index}] 应为对象")
+            };
+            ensure!(
+                fields
+                    .keys()
+                    .all(|k| matches!(k.as_str(), "filter" | "values")),
+                "updates[{index}] 只接受 filter 和 values"
+            );
+            args.extend(fields);
+        }
+        changes.push(
+            Change::parse(name, Value::Object(args))
+                .map_err(|e| anyhow::anyhow!("{key}[{index}]：{e}"))?,
+        );
+    }
+    Ok(changes)
+}
+
+enum Command {
+    Sql(String),
+    Insert(Vec<Document>),
+    Update(Document, Document),
+    Delete(Document),
+}
+
+impl Command {
+    // Compile the entire request before sending any part of it to the database.
+    fn prepare(p: &Profile, name: &str, changes: Vec<Change>) -> Result<Vec<Self>> {
+        if p.engine == MongoDB {
+            let bson = |fields| {
+                Document::try_from(fields).map_err(|_| anyhow::anyhow!("MongoDB 字段值无效"))
+            };
+            if matches!(name, "oce_insert" | "oce_insert_many") {
+                let docs = changes
+                    .into_iter()
+                    .map(|c| bson(c.values))
+                    .collect::<Result<_>>()?;
+                return Ok(vec![Self::Insert(docs)]);
+            }
+            return changes
+                .into_iter()
+                .map(|c| {
+                    let filter = bson(c.filter)?;
+                    if matches!(name, "oce_delete" | "oce_delete_many") {
+                        Ok(Self::Delete(filter))
+                    } else {
+                        Ok(Self::Update(filter, bson(c.values)?))
+                    }
+                })
+                .collect();
+        }
+        // TDengine DELETE requires a contiguous time range. Never widen a list
+        // of timestamps to a range that would include unselected readings.
+        if name == "oce_delete_many" && p.engine == TDengine {
+            let mut change = changes.into_iter().next().unwrap();
+            if let Some((field, items)) = change
+                .filter
+                .iter()
+                .find_map(|(k, v)| in_list(v).map(|items| (k, items)))
+            {
+                ensure!(
+                    change.filter.len() == 1,
+                    "TDengine 按列表删除时只接受时间戳字段"
+                );
+                let field = field.clone();
+                let items = items.to_vec();
+                return items
+                    .into_iter()
+                    .map(|item| {
+                        change.filter.insert(field.clone(), item);
+                        change.sql(p, name).map(Self::Sql)
+                    })
+                    .collect();
+            }
+            return Ok(vec![Self::Sql(change.sql(p, name)?)]);
+        }
+        if name == "oce_insert_many" {
+            let first = &changes[0];
+            let mut sql = first.sql(p, name)?;
+            for row in &changes[1..] {
+                ensure!(
+                    row.values.len() == first.values.len()
+                        && first.values.keys().all(|k| row.values.contains_key(k)),
+                    "SQL 批量新增的字段必须一致"
+                );
+                let values = first
+                    .values
+                    .keys()
+                    .map(|k| literal(&row.values[k]))
+                    .collect::<Result<Vec<_>>>()?;
+                sql.push_str(if p.engine == TDengine { " (" } else { ", (" });
+                sql.push_str(&values.join(", "));
+                sql.push(')');
+            }
+            return Ok(vec![Self::Sql(sql)]);
+        }
+        changes
+            .iter()
+            .map(|c| c.sql(p, name).map(Self::Sql))
+            .collect()
+    }
+
+    async fn execute(
+        self,
+        client: &query::Client,
+        p: &Profile,
+        table: &str,
+        many: bool,
+    ) -> Result<Value> {
+        use query::Client;
+        if let Client::Mongo(c) = client {
+            let collection = c.database(&p.db).collection::<Document>(table);
+            return Ok(match self {
+                Self::Insert(rows) if many => {
+                    let r = collection.insert_many(rows).ordered(true).await?;
+                    json!({"affected":r.inserted_ids.len()})
+                }
+                Self::Insert(mut rows) => {
+                    collection.insert_one(rows.remove(0)).await?;
+                    json!({"affected":1})
+                }
+                Self::Update(filter, values) => {
+                    let update = doc! {"$set":values};
+                    let r = if many {
+                        collection.update_many(filter, update).await?
+                    } else {
+                        collection.update_one(filter, update).await?
+                    };
+                    json!({"matched":r.matched_count,"affected":r.modified_count})
+                }
+                Self::Delete(filter) => {
+                    let r = if many {
+                        collection.delete_many(filter).await?
+                    } else {
+                        collection.delete_one(filter).await?
+                    };
+                    json!({"affected":r.deleted_count})
+                }
+                Self::Sql(_) => bail!("错误的写入类型"),
+            });
+        }
+        let Self::Sql(sql) = self else {
+            bail!("错误的写入类型")
+        };
+        if let Client::Pg(c, _) = client {
+            return Ok(json!({"affected":c.execute(sql.as_str(), &[]).await?}));
+        }
+        if let Client::Ws(ws) = client {
+            use taos::AsyncQueryable;
+            return Ok(json!({"affected":ws.exec(sql).await?}));
+        }
+        let grid = client.execute_sql(p, &sql).await?;
+        if many
+            && p.engine == TDengine
+            && grid
+                .cols
+                .first()
+                .is_some_and(|c| c.eq_ignore_ascii_case("affected_rows"))
+            && let Some(affected) = grid
+                .rows
+                .first()
+                .and_then(|r| r.first())
+                .and_then(Option::as_deref)
+                .and_then(|n| n.parse::<u64>().ok())
+        {
+            return Ok(json!({"affected":affected}));
+        }
+        Ok(json!({"submitted":true}))
+    }
+}
+
+const UNCONFIRMED: &str = "写入未确认。请核实数据、数据库权限及版本支持，避免重复提交";
+
+fn write_error(error: &anyhow::Error, total: usize) -> anyhow::Error {
+    use mongodb::error::{Error, ErrorKind};
+    // Ordered insert_many stops at the first rejected document.
+    if let Some(e) = error.downcast_ref::<Error>()
+        && let ErrorKind::InsertMany(details) = e.kind.as_ref()
+        && details.write_concern_error.is_none()
+        && let Some(first) = details.write_errors.as_ref().and_then(|v| v.first())
+        && first.index < total
+    {
+        return anyhow::anyhow!(
+            "{}",
+            json!({"error":"MongoDB 批量插入中止","affected":first.index,
+            "failed_index":first.index,"skipped":total-first.index-1})
+        );
+    }
+    anyhow::anyhow!(UNCONFIRMED)
+}
+
 impl Worker {
     pub(super) async fn write(&mut self, name: &str, params: Value) -> Result<Value> {
         self.policy.check(name)?;
-        let mut change = Change::parse(name, params)?;
-        self.resolve(&mut change.schema, &change.table)?;
+        let updates = name == "oce_update_many" && params.get("updates").is_some();
+        let mut changes = changes(name, params)?;
+        let input_count = changes.len();
+        let table = changes[0].table.clone();
+        let mut schema = changes[0].schema.clone();
+        self.resolve(&mut schema, &table)?;
+        for change in &mut changes {
+            change.schema.clone_from(&schema);
+        }
         let p = &self.p;
-        let sql = if p.engine == MongoDB {
-            None
-        } else {
-            Some(change.sql(p, name)?)
-        };
-        let failed =
-            || anyhow::anyhow!("写入未确认。请核实数据、数据库权限及版本支持，避免重复提交");
-        // Use a separate session so a writable connection never enters the PG read cache.
-        if p.engine == Postgres {
-            let (client, _guard) = db::pg_connect(p, false)
+        let commands = Command::prepare(p, name, changes)?;
+        let total = commands.len();
+        let sequential = updates || total > 1;
+        // Keep the writable PG session local to this request, separate from the read cache.
+        let pg;
+        let client = if p.engine == Postgres {
+            let (c, g) = db::pg_connect(p, false)
                 .await
                 .map_err(|_| anyhow::anyhow!("无法连接可写节点"))?;
-            self.policy.check(name)?;
-            let n = client
-                .execute(sql.unwrap().as_str(), &[])
+            pg = query::Client::Pg(c, g);
+            &pg
+        } else {
+            query::Client::get(p, &mut self.driver)
                 .await
-                .map_err(|_| failed())?;
-            return Ok(json!({"affected":n}));
-        }
-        let client = query::Client::get(p, &mut self.driver)
-            .await
-            .map_err(|_| anyhow::anyhow!("无法建立数据库连接"))?;
-        self.policy.check(name)?;
-        let result = async {
-            if let query::Client::Mongo(c) = client {
-                let collection = c.database(&p.db).collection::<Document>(&change.table);
-                let values = Document::try_from(change.values)?;
-                let filter = Document::try_from(change.filter)?;
-                return Ok::<_, anyhow::Error>(match name {
-                    "oce_insert" => {
-                        collection.insert_one(values).await?;
-                        json!({"affected":1})
+                .map_err(|_| anyhow::anyhow!("无法建立数据库连接"))?
+        };
+        self.fields = Default::default();
+        let mut results = Vec::new();
+        for (index, command) in commands.into_iter().enumerate() {
+            let result = match self.policy.check(name) {
+                Ok(()) => command
+                    .execute(client, p, &table, name.ends_with("_many"))
+                    .await
+                    .map_err(|e| write_error(&e, input_count)),
+                Err(e) => Err(e),
+            };
+            match result {
+                Ok(value) if sequential => results.push(value),
+                Ok(value) => return Ok(value),
+                Err(e) => {
+                    self.driver = None;
+                    if sequential {
+                        bail!(
+                            "{}",
+                            json!({"error":e.to_string(),"results":results,"failed_index":index,"skipped":total-index-1})
+                        )
                     }
-                    "oce_update" => {
-                        let r = collection.update_one(filter, doc! {"$set":values}).await?;
-                        json!({"matched":r.matched_count,"affected":r.modified_count})
-                    }
-                    "oce_delete" => {
-                        json!({"affected":collection.delete_one(filter).await?.deleted_count})
-                    }
-                    _ => bail!("未知操作"),
-                });
-            }
-            if let query::Client::Ws(ws) = client {
-                use taos::AsyncQueryable;
-                let affected = ws.exec(sql.unwrap()).await?;
-                return Ok(json!({"affected":affected}));
-            }
-            client.execute_sql(p, &sql.unwrap()).await?;
-            Ok(json!({"submitted":true}))
-        }
-        .await;
-        match result {
-            Err(_) => {
-                self.driver = None;
-                Err(failed())
-            }
-            Ok(v) => {
-                self.fields = Default::default();
-                Ok(v)
+                    return Err(e);
+                }
             }
         }
+        let mut summary = json!({});
+        if let Some(affected) = results
+            .iter()
+            .try_fold(0u64, |n, v| n.checked_add(v["affected"].as_u64()?))
+        {
+            summary["affected"] = json!(affected);
+        }
+        summary["results"] = Value::Array(results);
+        Ok(summary)
     }
 }
 
@@ -301,6 +550,7 @@ async fn live_writes() -> Result<()> {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
+        many_tests::check_live_batch(&mut w, table).await?;
     }
     Ok(())
 }
@@ -346,7 +596,25 @@ async fn live_td_writes() -> Result<()> {
             json!({"name":"oce_delete","arguments":{"table":"readings","filter":{"ts":ts}}}),
         )
         .await?;
+        assert_eq!(w.run(q.clone()).await?["rows"], json!([]));
+        let inserted = w
+            .dispatch(
+                json!({"name":"oce_insert_many","arguments":{"table":"readings",
+            "rows":[{"ts":ts,"val":1},{"val":2,"ts":ts+1},{"ts":ts+2,"val":3}]}}),
+            )
+            .await?;
+        assert_eq!(inserted["affected"], 3);
+        assert_eq!(w.run(q.clone()).await?["rows"].as_array().unwrap().len(), 3);
+        w.dispatch(json!({"name":"oce_delete_many","arguments":{"table":"readings","filter":{"ts":{"$in":[ts,ts+2]}}}})).await?;
+        assert_eq!(w.run(q.clone()).await?["rows"], json!([["2"]]));
+        w.dispatch(
+            json!({"name":"oce_delete_many","arguments":{"table":"readings","filter":{"ts":ts+1}}}),
+        )
+        .await?;
         assert_eq!(w.run(q).await?["rows"], json!([]));
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod many_tests;

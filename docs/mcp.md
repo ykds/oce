@@ -10,11 +10,11 @@
 
 ## MCP 权限
 
-打开「设置 → MCP 权限」。首次安装或从旧版本升级时，连接列表、表目录、字段详情、查询和批量查询默认全部勾选。新增、更新、删除默认关闭，可独立开启。关闭查询会同时关闭批量查询。选择「恢复默认」后保存可回到只读状态。
+打开「设置 → MCP 权限」。首次安装或从旧版本升级时，连接列表、表目录、字段详情、查询和批量查询默认全部勾选。新增、更新、删除默认关闭，可独立开启。每项同时授权对应的单项和批量工具，升级后已开启的写权限也会生效。批量写入不需要查询或批量查询权限。关闭查询会同时关闭批量查询。选择「恢复默认」后保存可回到只读状态。
 
 设置作用于全部客户端和所有当前及后续共享的库，不影响手动查询。权限保存在 OCE 数据目录的 `mcp-permissions.json`，随应用内卸载清理。保存后，服务端会检查后续请求和排队中的操作，已发送给数据库的语句可能继续执行。若客户端缓存了工具列表，刷新工具列表或重启客户端即可查看新增工具。
 
-写操作受数据库账号权限、表引擎及版本限制。仅支持目录内的单表或集合，拒绝原始 SQL、空筛选和无条件更新或删除。多个条件按 AND 匹配。SQL 会修改全部匹配行，请优先按唯一键定位。MongoDB 更新或删除一条匹配文档。TDengine 同时间戳插入可能覆盖原值，UPDATE 需要服务端支持，实测 3.4.2.2.community 拒绝该语句。OCE 不会自动改成插入。ClickHouse 更新与删除使用异步 mutation，提交成功不保证数据立即可见。请求超时或连接断开后请先核实结果，避免重复写入。
+写操作受数据库账号权限、表引擎及版本限制。仅支持目录内的单表或集合，拒绝原始 SQL、空筛选和无条件更新或删除。多个条件按 AND 匹配。SQL 会修改全部匹配行，请优先按唯一键定位。MongoDB 的 `oce_update` 和 `oce_delete` 只操作一条匹配文档，批量工具操作所有匹配文档。TDengine 同时间戳插入可能覆盖原值，UPDATE 需要服务端支持，实测 3.4.2.2.community 拒绝该语句。OCE 不会自动改成插入。ClickHouse 更新与删除使用异步 mutation，提交成功不保证数据立即可见。请求超时或连接断开后请先核实结果，避免重复写入。
 
 ## 客户端检测与注册
 
@@ -45,6 +45,9 @@ AGY CLI 仅检测可执行的 `agy` 命令。它与 Antigravity 桌面版共用�
 | `oce_insert` | 新增单条记录，传入 connection、table、values |
 | `oce_update` | 更新匹配记录，传入 connection、table、非空等值 filter 和 values |
 | `oce_delete` | 删除匹配记录，传入 connection、table、非空等值 filter |
+| `oce_insert_many` | 用 `rows` 数组向同一张表或集合批量新增 |
+| `oce_update_many` | 用 `filter` 和 `values` 统一更新，或用 `updates` 逐项更新 |
+| `oce_delete_many` | 删除非空 `filter` 匹配的全部记录，可用 `$in` 指定多个 ID |
 | `oce_connections` | 列出当前共享的连接名、库名、别名、类型和临时 ID，重新授权后 ID 更新 |
 | `oce_tables` | 搜索已加载的目录，支持 `search` 和 `offset`，每批最多 100 个，包括目录内的系统对象 |
 | `oce_describe` | 查询字段名、类型和可用的注释。MongoDB 根据前 8 条文档推断顶层字段，可能遗漏稀有字段。传 `refresh: true` 可强制刷新 |
@@ -54,6 +57,43 @@ AGY CLI 仅检测可执行的 `agy` 命令。它与 Antigravity 桌面版共用�
 所有需要 `connection` 的工具均可直接使用 `连接名/库名` 或唯一的库名，无需先列出连接。名称需精确匹配。重名时使用临时 ID。形似 ID 的 24 位十六进制库名需使用完整别名。别名会按当前共享列表解析，若需锁定特定会话请使用临时 ID。
 
 字段缓存按授权、Schema 和表隔离，有效期 5 分钟。每个授权最多保留 32 份结构，超过 64 KiB 的单份结构不缓存。撤销授权同时释放缓存。业务查询结果不缓存。
+
+### 批量写入
+
+每次请求指定同一组 `connection`、`table` 和可选的 `schema`。整批共享 64 KiB 请求上限和 12 秒处理时间。`rows`、`updates` 和每个 `$in` 数组各限 1 到 100 项。**限制的是输入项数，单个条件也可能匹配超过 100 条记录。** 建议先用查询核对范围。
+
+用 `oce_insert_many` 插入多条记录。SQL 各行字段须一致，顺序可不同。MongoDB 允许各文档字段不同。
+
+```json
+{"connection":"dev","table":"devices","rows":[{"id":1,"site":"A"},{"id":2,"site":"B"}]}
+```
+
+用 `oce_update_many` 统一修改。批量更新和删除的每个筛选字段支持等值或 `$in`，多个字段取 AND。MongoDB 的 ObjectId 写作 `{"$oid":"507f1f77bcf86cd799439011"}`，也可放入 `$in`。
+
+```json
+{"connection":"dev","table":"devices","filter":{"id":{"$in":[1,2]}},"values":{"active":true}}
+```
+
+也可以给 `oce_update_many` 传 `updates`，此时不能再传顶层 `filter` 或 `values`。每项修改全部匹配记录，条件重叠时同一条记录可能被多次修改。
+
+```json
+{"connection":"dev","table":"devices","updates":[
+  {"filter":{"id":1},"values":{"site":"C"}},
+  {"filter":{"id":2},"values":{"site":"D"}}
+]}
+```
+
+用 `oce_delete_many` 删除指定 ID 中同时符合站点条件的记录。TDengine 使用 `$in` 删除时只能指定时间戳字段，OCE 逐个时间戳执行等值删除。
+
+```json
+{"connection":"dev","table":"devices","filter":{"id":{"$in":[1,2]},"site":"C"}}
+```
+
+OCE 先校验整批参数。数据库返回影响行数时用 `affected` 表示，MongoDB 更新另有 `matched`。ClickHouse 等无法确认行数时只返回 `submitted: true`。多条语句按输入顺序执行，`results` 按顺序列出结果，合计影响行数可能重复计算同一行。
+
+批量操作不保证原子性。逐项执行遇错停止，已提交的操作不会自动回滚。错误中 `failed_index` 从 0 开始，`skipped` 表示后续未执行的项数，`results` 只含此前成功返回的结果。MongoDB 有序插入遇到明确的单项错误时返回已插入数量及失败位置。超时、断连或结果不明时先核实数据，避免整批重试。
+
+### 查询示例
 
 以下 `oce_batch` 示例在一次 MCP 调用中取最近 5 条记录并统计数量。各项仍会分别访问数据库，不保证同一事务快照。
 

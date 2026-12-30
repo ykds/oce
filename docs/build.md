@@ -27,7 +27,7 @@ open dist/OCE.app
 
 安装与卸载验收在构建 mirror 后执行 `MCP_INSTALL_CHECK=1 node tests/ui.cjs 210,112 55,758 213,528 398,383 398,424 398,465 799,514 799,514 55,758 213,528 398,424 799,514 398,383 398,465 799,514 799,514`。将 `MCP_INSTALL_CHECK=1` 改为 `MCP_INSTALL_CHECK=workspace` 可在新的空测试目录验证注册前后工作区模式保持不变。测试使用独立的 `.tools/sandbox/agents`，通过 Codex CLI 验证注册信息，并检查其他客户端的配置文件。
 
-权限验收使用 `OCE_TEST_DARK=1 MCP_CHECK=permissions node tests/ui.cjs 210,112 55,758 212,492 406,460 406,374 785,554 restart 210,112 55,758 212,492 800,235 785,554`，覆盖授权、重启和恢复默认。
+权限验收使用 `OCE_TEST_DARK=1 MCP_CHECK=permissions node tests/ui.cjs 210,145 55,758 212,492 406,460 406,374 785,554 restart 210,145 55,758 212,492 800,235 785,554`，覆盖新增与批量新增共用授权、拒绝未授权的批量更新和删除、重启及恢复默认。
 
 MCP 验收使用 `cargo test --locked --offline` 的本地 MongoDB 模拟服务，并在构建 mirror 后运行 `MCP_CHECK=1 TD_CHECK=1 node tests/ui.cjs 210,112 210,112`。两者都需要本机回环端口权限。
 
