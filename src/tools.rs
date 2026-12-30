@@ -185,6 +185,109 @@ mod tests {
     }
 
     #[test]
+    fn completion_loads_td_fields_before_first_query() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let ctx = Context::default();
+        let mut app = App::new(&ctx);
+        let mut p = TDengine.new_profile();
+        p.db = "hps".into();
+        p.host = "127.0.0.1".into();
+        let listener = app
+            .rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        p.port = listener.local_addr().unwrap().port();
+        let mut catalog = Grid::default();
+        catalog.rows.push(vec![Some("real_metric_stable".into())]);
+        app.accept_verified(p.clone(), catalog);
+        let server = app.rt.spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut body = vec![];
+            let query = b"DESCRIBE `real_metric_stable`";
+            while !body.ends_with(query) && body.len() < 4096 {
+                if stream.read_buf(&mut body).await.unwrap() == 0 {
+                    break;
+                }
+            }
+            assert!(body.ends_with(query));
+            let json =
+                r#"{"code":0,"column_meta":[["field",8,64]],"data":[["time"],["load_vehicle"]]}"#;
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            listener
+        });
+        let mut tab = Tab::new(p.clone(), "".into(), "".into(), "".into(), None, 1);
+        let frame = |t: &mut Tab, events| {
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        t.complete.keys(ui);
+                        let mut out = TextEdit::multiline(&mut t.sql).code_editor().show(ui);
+                        out.response.request_focus();
+                        t.complete_sql(ui, &mut out, &app.sessions, &app.rt);
+                    });
+                },
+            );
+        };
+        frame(&mut tab, vec![]);
+        frame(
+            &mut tab,
+            vec![Event::Text(
+                "select * from real_metric_stable where t".into(),
+            )],
+        );
+        frame(&mut tab, vec![Event::Text("i".into())]);
+        for _ in 0..100 {
+            if !tab.complete.options.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            frame(&mut tab, vec![]);
+        }
+        assert_eq!(tab.complete.options, ["time"]);
+        assert!(tab.grid.cols.is_empty() && tab.job.is_none());
+        let listener = app.rt.block_on(server).unwrap();
+        let mut other = Tab::new(p.clone(), "".into(), "".into(), "".into(), None, 2);
+        other.grid.cols.push("trailing_old_column".into());
+        frame(
+            &mut other,
+            vec![Event::Text(
+                "select * from real_metric_stable a where a.".into(),
+            )],
+        );
+        assert_eq!(other.complete.options, ["time", "load_vehicle"]);
+        assert!(
+            app.rt
+                .block_on(async {
+                    tokio::time::timeout(Duration::from_millis(50), listener.accept()).await
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn completion_after_alias_dot_does_not_need_a_prefix() {
+        let fields = ["time".to_string(), "load_vehicle".to_string()];
+        assert_eq!(
+            suggest("select * from real_metric_stable a where a.", &[], &fields),
+            fields
+        );
+        assert!(suggest("select * from t where 'a.", &[], &fields).is_empty());
+    }
+
+    #[test]
     fn completion_limits_candidates_to_sql_context() {
         let tables = [
             ("information_schema".into(), "udt_privileges".into()),
@@ -721,7 +824,20 @@ fn table_options(objects: &[(String, String)], schema: Option<&str>, input: &str
     best.into_iter().map(|(_, s)| s).collect()
 }
 
+#[cfg(test)]
 fn suggest(s: &str, objects: &[(String, String)], cols: &[String]) -> Vec<String> {
+    suggest_with(s, objects, |_, add| {
+        for name in cols {
+            add(name);
+        }
+    })
+}
+
+fn suggest_with(
+    s: &str,
+    objects: &[(String, String)],
+    load: impl FnOnce(Option<&str>, &mut dyn FnMut(&str)),
+) -> Vec<String> {
     let word = prefix(s);
     let Some(tokens) = editor::completion_tokens(s, word) else {
         return vec![];
@@ -804,19 +920,20 @@ fn suggest(s: &str, objects: &[(String, String)], cols: &[String]) -> Vec<String
         },
     };
     let mut list = vec![];
-    let cols = if columns { cols } else { &[] };
-    for candidate in cols
-        .iter()
-        .map(String::as_str)
-        .chain(keywords.split_whitespace())
-    {
+    let mut add = |candidate: &str| {
+        if list.len() == MAX_SUGGESTIONS {
+            return;
+        }
         let name = candidate.to_lowercase();
         if name != lower && name.starts_with(&lower) && !list.iter().any(|s| s == candidate) {
             list.push(candidate.to_owned());
-            if list.len() == MAX_SUGGESTIONS {
-                break;
-            }
         }
+    };
+    if columns {
+        load(schema, &mut add);
+    }
+    for name in keywords.split_whitespace() {
+        add(name);
     }
     list
 }
@@ -826,20 +943,41 @@ pub struct Complete {
     cursor: text::CCursor,
     index: usize,
     accept: bool,
+    waiting: bool,
 }
+
+impl Tab {
+    pub fn complete_sql(
+        &mut self,
+        ui: &mut Ui,
+        out: &mut text_edit::TextEditOutput,
+        sessions: &sessions::Sessions,
+        rt: &tokio::runtime::Runtime,
+    ) {
+        let session = sessions.open.get(&self.p.id).filter(|s| {
+            !s.browsing && s.profile.db == self.p.db && s.profile.engine == self.p.engine
+        });
+        self.complete.show(ui, out, &mut self.sql, session, rt);
+    }
+}
+
 impl Complete {
     pub fn active(&self) -> bool {
-        !self.options.is_empty()
+        self.waiting || !self.options.is_empty()
     }
     pub fn keys(&mut self, ui: &Ui) {
-        if self.options.is_empty() {
+        if !self.active() {
             return;
         }
         let complete = Hotkey::Complete.binding(ui.ctx());
         ui.input_mut(|i| {
             if i.consume_key(Modifiers::NONE, Key::Escape) {
-                self.options.clear();
-            } else if complete.consume(i) {
+                *self = Self::default();
+            }
+            if self.options.is_empty() {
+                return;
+            }
+            if complete.consume(i) {
                 self.accept = true;
             } else if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
                 self.index = (self.index + 1) % self.options.len();
@@ -853,8 +991,8 @@ impl Complete {
         ui: &Ui,
         out: &mut text_edit::TextEditOutput,
         sql: &mut String,
-        objects: &[(String, String)],
-        cols: &[String],
+        session: Option<&sessions::Session>,
+        rt: &tokio::runtime::Runtime,
     ) {
         // Tab and popup clicks can move egui focus before TextEdit reports its cursor.
         let caret = out
@@ -866,7 +1004,7 @@ impl Complete {
             *self = Self::default();
             return;
         };
-        if self.options.is_empty() && !out.response.changed() {
+        if !self.active() && !out.response.changed() {
             return;
         }
         let cursor = caret.ccursor.index;
@@ -875,14 +1013,35 @@ impl Complete {
         let word = prefix(before);
         if out.response.changed() {
             *self = Self::default();
-            if word.is_empty()
+            if (word.is_empty() && !before.ends_with('.'))
                 || word.starts_with(|c: char| c.is_ascii_digit())
                 || sql.trim_start().starts_with("@query")
             {
                 return;
             }
             self.cursor = caret.ccursor;
-            self.options = suggest(before, objects, cols);
+        } else if !self.accept
+            && (self.cursor.index != cursor
+                || (!out.response.has_focus() && !ui.input(|i| i.pointer.any_down())))
+        {
+            *self = Self::default();
+            return;
+        }
+        if out.response.changed() || (self.waiting && !self.accept) {
+            self.waiting = false;
+            let objects = session.map_or(&[][..], |s| s.objects.as_slice());
+            self.options = suggest_with(before, objects, |owner, add| {
+                if let Some(session) = session {
+                    self.waiting = session.completion_columns(
+                        rt,
+                        ui.ctx(),
+                        sql::current(sql, cursor),
+                        owner,
+                        add,
+                    );
+                }
+            });
+            self.index = self.index.min(self.options.len().saturating_sub(1));
         }
         if self.options.is_empty() {
             return;
@@ -974,11 +1133,16 @@ fn tab_completes_in_editor_without_running_query() {
         ),
         ("select * from 设备", "select * from 业务_设备表"),
     ] {
-        let objects = [
-            ("public".into(), "vpp_test_device".into()),
-            ("public".into(), "业务_设备表".into()),
-        ];
         let c = Context::default();
+        let mut app = App::new(&c);
+        let mut p = Postgres.new_profile();
+        p.db = "app".into();
+        let mut catalog = Grid::default();
+        catalog.rows = ["vpp_test_device", "业务_设备表"]
+            .into_iter()
+            .map(|table| vec![Some("public".into()), Some(table.into())])
+            .collect();
+        app.accept_verified(p.clone(), catalog);
         let mut state = Complete::default();
         let mut sql = String::new();
         for events in [
@@ -1002,7 +1166,13 @@ fn tab_completes_in_editor_without_running_query() {
                         state.keys(ui);
                         let mut out = TextEdit::multiline(&mut sql).code_editor().show(ui);
                         out.response.request_focus();
-                        state.show(ui, &mut out, &mut sql, &objects, &[]);
+                        state.show(
+                            ui,
+                            &mut out,
+                            &mut sql,
+                            app.sessions.open.get(&p.id),
+                            &app.rt,
+                        );
                     });
                 },
             );

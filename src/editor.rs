@@ -1,4 +1,5 @@
 use super::*;
+pub(crate) mod columns;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
@@ -19,6 +20,15 @@ fn token(src: &str) -> (&str, Kind) {
         (src.find('\n').unwrap_or(src.len()), Comment)
     } else if let Some(rest) = src.strip_prefix("/*") {
         (rest.find("*/").map_or(src.len(), |i| i + 4), Comment)
+    } else if let Some(rest) = src.strip_prefix('$')
+        && let Some(i) = rest.find('$')
+        && rest[..i].chars().all(|c| c.is_alphanumeric() || c == '_')
+    {
+        let tag = &src[..i + 2];
+        let end = src[tag.len()..]
+            .find(tag)
+            .map_or(src.len(), |n| n + 2 * tag.len());
+        (end, String)
     } else if matches!(first, '\'' | '"' | '`') {
         let mut it = src.char_indices().skip(1).peekable();
         let mut len = src.len();
@@ -66,6 +76,10 @@ pub fn completion_tokens<'a>(mut sql: &'a str, word: &str) -> Option<Vec<&'a str
         let (part, kind) = token(sql);
         sql = &sql[part.len()..];
         if sql.is_empty() {
+            if part == "." && word.is_empty() {
+                tokens.push(part);
+                return Some(tokens);
+            }
             return (!word.is_empty()
                 && part == word
                 && matches!(kind, Kind::Plain | Kind::Keyword))
@@ -142,6 +156,7 @@ fn highlights_without_altering_text() {
         ("COUNT(*)", "COUNT", Function),
         ("12.5,", "12.5", Number),
         ("'中''文' AS", "'中''文'", String),
+        ("$q$from t;$q$ AS", "$q$from t;$q$", String),
         ("-- SELECT\nx", "-- SELECT", Comment),
         ("/* 表 */1", "/* 表 */", Comment),
         ("\"FROM\".", "\"FROM\"", Identifier),

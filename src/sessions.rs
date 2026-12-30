@@ -22,6 +22,7 @@ pub struct Session {
     pub next_catalog: Option<db::TdPage>,
     pub tree: schema::Tree,
     pub objects: Vec<(String, String)>,
+    pub columns: std::cell::RefCell<editor::columns::Cache>,
 }
 
 #[derive(Default)]
@@ -333,6 +334,7 @@ impl App {
                 next_catalog: None,
                 tree: Default::default(),
                 objects: Vec::new(),
+                columns: Default::default(),
             },
         );
         if focus {
@@ -395,6 +397,7 @@ impl App {
                 next_catalog: grid.next_catalog,
                 tree,
                 objects,
+                columns: Default::default(),
             },
         );
         self.sync_mcp(mcp::install::registered());
@@ -825,6 +828,7 @@ mod tests {
                     next_catalog: None,
                     tree: Default::default(),
                     objects: vec![],
+                    columns: Default::default(),
                 },
             );
             let before = app.tabs.len();

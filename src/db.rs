@@ -155,6 +155,7 @@ pub mod settings;
 pub enum Request {
     Settings(settings::Section),
     Catalog,
+    Columns,
     More(TdPage),
     Probe,
     Query,
@@ -190,7 +191,10 @@ pub async fn execute(
     collection: String,
     request: Request,
 ) -> Result<Grid> {
-    let meta = matches!(request, Request::Catalog | Request::More(_));
+    let meta = matches!(
+        request,
+        Request::Catalog | Request::More(_) | Request::Columns
+    );
     let probe = matches!(request, Request::Probe) && p.engine == TDengine;
     let offset = if let Request::Page(offset) = request {
         if p.engine != MongoDB {

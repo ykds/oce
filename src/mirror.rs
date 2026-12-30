@@ -204,13 +204,13 @@ impl Bridge {
                         modifiers,
                     });
                 }
-            } else if cmd == "enter" || cmd == "escape" {
+            } else if matches!(cmd.as_str(), "enter" | "escape" | "tab") {
                 for pressed in [true, false] {
                     input.events.push(Event::Key {
-                        key: if cmd == "escape" {
-                            Key::Escape
-                        } else {
-                            Key::Enter
+                        key: match cmd.as_str() {
+                            "escape" => Key::Escape,
+                            "tab" => Key::Tab,
+                            _ => Key::Enter,
                         },
                         physical_key: None,
                         pressed,

@@ -29,6 +29,9 @@ const wait=ms=>new Promise(r=>setTimeout(r,ms));
  const ports=[],targets=[],calls=[],input=require("node:crypto").randomBytes(8).toString("hex");
  const auth=[];let releaseRefresh;
  process.env.OCE_TEST_INPUT=process.env.GROUP_CHECK?"X":input;
+ if(process.env.COLUMN_CHECK)process.env.OCE_TEST_INPUT=process.env.OCE_SCHEMA_FIXTURE
+   ? "select * from public.devices d where d.dev"
+   : process.env.TD_CHECK?"select * from devices where ti":"select * from devices a join events b on b.ti";
 
  const server=require("node:http").createServer((req,res)=>{
  let body="";req.on("data",b=>body+=b);req.on("end",()=>{calls.push(body);ports.push(req.socket.remotePort);
@@ -53,6 +56,11 @@ const wait=ms=>new Promise(r=>setTimeout(r,ms));
  if(process.env.MCP_CHECK && body==="DESCRIBE `devices`"){
    if(process.env.TD_CHECK)res.end(JSON.stringify({code:0,column_meta:[["Field"],["Type"],["Length"],["Note"]],data:[["ts","TIMESTAMP",8,""]]}));
    else res.end('["name","type","comment"]\n["String","String","String"]\n["ts","DateTime","timestamp"]\n');
+   return;
+ }
+ if(process.env.COLUMN_CHECK && body.startsWith("DESCRIBE ")){
+   if(process.env.TD_CHECK)res.end(JSON.stringify({code:0,column_meta:[["field",8,64]],data:[["time"],["load_vehicle"]]}));
+   else res.end('["name","type"]\n["String","String"]\n["time","DateTime"]\n');
    return;
  }
  if(process.env.TD_CHECK){
@@ -123,7 +131,7 @@ const wait=ms=>new Promise(r=>setTimeout(r,ms));
  await page.evaluate(()=>draw("capture"));
  let folded=false,editorBase,groupRow,prev,sidebar,quickScale,settingsLayout,mongoHeader,editBackground,originalRow,dirtyRow;
  for(const [i,arg] of ["home",...process.argv.slice(2)].entries()){
- if(["save-query","save-as","find-query","paste-nodes","outside","outside-editor","native-esc","icon-off","icon-on","hidden","native-enter","native-text","menu-quick","menu-main","menu-exit","hotkey","quick-preview","mongo-table","mongo-filter","sql-input","sql-next"].includes(arg)){
+ if(["tab","save-query","save-as","find-query","paste-nodes","outside","outside-editor","native-esc","icon-off","icon-on","hidden","native-enter","native-text","menu-quick","menu-main","menu-exit","hotkey","quick-preview","mongo-table","mongo-filter","sql-input","sql-next"].includes(arg)){
  if(arg==="quick-preview"){
  quickScale=await page.evaluate(()=>document.querySelector("img").naturalWidth/1220);
  }
@@ -280,6 +288,16 @@ const wait=ms=>new Promise(r=>setTimeout(r,ms));
    assert.equal(registered(agy),step>=6 && step<14);
    assert(!fs.existsSync(root+"/.config/opencode/opencode.json"));
    assert(!fs.existsSync(root+"/Library/Application Support/Code/User/mcp.json"));
+ }
+ if(process.env.COLUMN_CHECK && arg==="tab"){
+   const metadata=calls.filter(q=>q.startsWith("DESCRIBE ")||q.includes("FROM information_schema.columns"));
+   assert.equal(metadata.length,1);
+   if(process.env.OCE_SCHEMA_FIXTURE)assert.match(metadata[0],/table_schema = 'public'\s+AND table_name = 'devices'/);
+   else assert.equal(metadata[0],process.env.TD_CHECK?"DESCRIBE `devices`":"DESCRIBE `events`");
+   assert(!calls.some(q=>q.startsWith("select *")),"completion must not execute the draft");
+ }
+ if(process.env.COLUMN_CHECK && (arg==="enter" || arg==="1135,78")){
+   assert.equal(calls.at(-1).split("\n")[0],process.env.OCE_TEST_INPUT+(process.env.OCE_SCHEMA_FIXTURE?"ice_id":"me"));
  }
  if(process.env.TD_SAVE_CHECK && i===2){
    assert.equal(calls[0],"SELECT SERVER_VERSION()");

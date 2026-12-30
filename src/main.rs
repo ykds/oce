@@ -88,8 +88,13 @@ fn start(
 ) -> Job {
     let (tx, rx) = mpsc::channel();
     let ctx = c.clone();
+    let viewport = c.viewport_id();
     let task = rt.spawn(async move {
-        let result = tokio::time::timeout(Duration::from_secs(65), db::execute(p, q, t, request))
+        let timeout = match request {
+            db::Request::Columns => Duration::from_secs(8),
+            _ => Duration::from_secs(65),
+        };
+        let result = tokio::time::timeout(timeout, db::execute(p, q, t, request))
             .await
             .map_err(|_| Failure::from("请求超时"))
             .and_then(|r| {
@@ -102,7 +107,10 @@ fn start(
                 })
             });
         let _ = tx.send(result);
-        ctx.request_repaint();
+        ctx.request_repaint_of(viewport);
+        if viewport != ViewportId::ROOT {
+            ctx.request_repaint_of(ViewportId::ROOT);
+        }
     });
     Job {
         rx,
@@ -188,6 +196,7 @@ impl Tab {
         }
     }
     fn clear_result(&mut self) {
+        self.complete = Default::default();
         self.grid = Grid::default();
         self.documents = Default::default();
         self.edit = Default::default();
@@ -1138,14 +1147,7 @@ impl App {
                                 .layouter(&mut editor::highlight)
                                 .show(ui);
                             if t.p.engine != MongoDB {
-                                let objects = self
-                                    .sessions
-                                    .open
-                                    .get(&t.p.id)
-                                    .filter(|s| s.profile.db == t.p.db)
-                                    .map_or(&[][..], |s| s.objects.as_slice());
-                                t.complete
-                                    .show(ui, &mut output, &mut t.sql, objects, &t.grid.cols);
+                                t.complete_sql(ui, &mut output, &self.sessions, &self.rt);
                             }
                             let active_row = output
                                 .cursor_range
