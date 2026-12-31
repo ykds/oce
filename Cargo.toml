@@ -1,6 +1,6 @@
 [package]
 name = "oce"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 
 [dependencies]
@@ -17,12 +17,13 @@ native-tls = "0.2"
 mongodb = "3.2"
 reqwest = {version="0.12",features=["stream","json"]}
 serde = {version="1",features=["derive"]}
-serde_json = {version="1", features=["arbitrary_precision"]}
+serde_json = {version="1", features=["arbitrary_precision","preserve_order"]}
 ring = "0.17.14"
 zeroize = "1"
 anyhow = "1"
 taos = {version="0.12",default-features=false,features=["ws-rustls"]}
 image = {version="0.25",default-features=false,features=["png"]}
+sqlparser = { version = "0.64.0", features = ["visitor"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-foundation = {version="0.3.2", default-features=false, features=["std","NSFileManager","NSError","NSString","NSURL"]}
 security-framework = "3"

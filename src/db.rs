@@ -398,6 +398,16 @@ pub fn http_client(p: &Profile) -> Result<reqwest::Client> {
         .build()?)
 }
 pub async fn http_read(client: &reqwest::Client, p: &Profile, q: &str, meta: bool) -> Result<Grid> {
+    http_sql(client, p, q, meta, false).await
+}
+
+pub async fn http_sql(
+    client: &reqwest::Client,
+    p: &Profile,
+    q: &str,
+    meta: bool,
+    readonly: bool,
+) -> Result<Grid> {
     let ch = p.engine == ClickHouse;
     let mut nodes = p.http_nodes().into_iter().peekable();
     let mut res = loop {
@@ -411,6 +421,9 @@ pub async fn http_read(client: &reqwest::Client, p: &Profile, q: &str, meta: boo
         if ch {
             if !p.db.is_empty() {
                 url.query_pairs_mut().append_pair("database", &p.db);
+            }
+            if readonly {
+                url.query_pairs_mut().append_pair("readonly", "1");
             }
             url.query_pairs_mut()
                 .append_pair("default_format", "JSONCompactEachRowWithNamesAndTypes")
