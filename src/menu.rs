@@ -58,7 +58,7 @@ pub struct Menu {
     pub recorder: shortcut::Recorder,
     pub hidden: bool,
     pub integration: Option<Integration>,
-    pub permissions: Option<mcp::Permissions>,
+    pub permissions: Option<permissions::Dialog>,
 }
 
 impl Menu {
@@ -142,7 +142,9 @@ impl Menu {
                 ui.spacing_mut().item_spacing.y = 4.;
                 let summary = if permissions.writable() {
                     "可写"
-                } else if permissions == mcp::Permissions::default() {
+                } else if permissions == mcp::Permissions::default()
+                    || permissions == mcp::Permissions::read_only()
+                {
                     "只读"
                 } else {
                     "自定义"
@@ -189,7 +191,7 @@ impl Menu {
                             }
                             self.recorder.open = true;
                         } else if title == "MCP 权限" {
-                            self.permissions = Some(permissions);
+                            self.permissions = Some(permissions::Dialog::new(permissions));
                         } else {
                             self.integration = Some(Integration::new());
                         }
@@ -427,115 +429,4 @@ pub fn fade_light(c: &Context) {
 mod integration;
 pub use integration::Integration;
 
-pub fn permissions_dialog(
-    c: &Context,
-    draft: &mut mcp::Permissions,
-    bridge: &mcp::Bridge,
-    warning: &mut String,
-) -> bool {
-    let modal = Modal::new(Id::new("mcp-permissions"))
-        .frame(
-            Frame::window(&c.style())
-                .inner_margin(22)
-                .corner_radius(15.),
-        )
-        .show(c, |ui| {
-            ui.set_width(450.);
-            ui.spacing_mut().item_spacing.y = 10.;
-            let muted = brand::muted(ui);
-
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("MCP 权限").size(19.).strong());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("恢复默认").clicked() {
-                        *draft = Default::default();
-                    }
-                });
-            });
-            ui.label(
-                RichText::new("应用于所有 MCP 客户端和共享数据库，不影响手动查询。")
-                    .size(13.)
-                    .color(muted),
-            );
-            permission_group(ui, draft, true);
-            permission_group(ui, draft, false);
-            ui.horizontal(|ui| {
-                ui.colored_label(
-                    if draft.writable() {
-                        ui.visuals().warn_fg_color
-                    } else {
-                        muted
-                    },
-                    if draft.writable() {
-                        "允许写入，操作可能无法撤销"
-                    } else {
-                        "写入已禁用"
-                    },
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let label = if draft.writable() {
-                        "保存并允许写入"
-                    } else {
-                        "保存权限"
-                    };
-                    if primary(ui, label).clicked() {
-                        if let Err(e) = bridge.save_permissions(*draft) {
-                            *warning = format!("权限未保存。{e}");
-                        }
-                        return true;
-                    }
-                    ui.button("取消").clicked()
-                })
-                .inner
-            })
-            .inner
-        });
-    modal.inner || modal.should_close()
-}
-
-fn permission_group(ui: &mut Ui, draft: &mut mcp::Permissions, read: bool) {
-    let accent = brand::accent(ui);
-    let muted = brand::muted(ui);
-
-    let tone = if read {
-        accent
-    } else if ui.visuals().dark_mode {
-        Color32::from_rgb(232, 191, 131)
-    } else {
-        Color32::from_rgb(157, 101, 21)
-    };
-    Frame::new()
-        .inner_margin(14)
-        .corner_radius(11.)
-        .fill(tone.gamma_multiply(0.075))
-        .show(ui, |ui| {
-            ui.set_width(422.);
-            let title = if read { "读取" } else { "写入" };
-            ui.label(RichText::new(title).color(tone).strong());
-            eframe::egui::Grid::new(("operations", read))
-                .num_columns(3)
-                .min_col_width(129.)
-                .spacing(vec2(10., 12.))
-                .show(ui, |ui| {
-                    if read {
-                        ui.checkbox(&mut draft.connections, "连接列表");
-                        ui.checkbox(&mut draft.tables, "表目录");
-                        ui.checkbox(&mut draft.describe, "字段详情");
-                        ui.end_row();
-                        if ui.checkbox(&mut draft.query, "查询  Query").changed() && !draft.query {
-                            draft.batch = false;
-                        }
-                        ui.add_enabled(draft.query, Checkbox::new(&mut draft.batch, "批量查询"))
-                            .on_disabled_hover_text("请先开启查询");
-                    } else {
-                        ui.checkbox(&mut draft.insert, "新增  Insert");
-                        ui.checkbox(&mut draft.update, "更新  Update");
-                        ui.checkbox(&mut draft.delete, "删除  Delete");
-                    }
-                });
-            if !read {
-                let note = "授权包含批量写入。批量更新和删除会影响所有匹配记录。\nTDengine 写入相同时间戳时可能覆盖原记录。";
-                ui.label(RichText::new(note).size(12.).color(muted));
-            }
-        });
-}
+mod permissions;

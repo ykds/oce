@@ -1390,7 +1390,7 @@ impl eframe::App for App {
         self.uninstall_dialog(c);
         if let Some(menu) = self.menu.as_mut()
             && let Some(draft) = menu.permissions.as_mut()
-            && menu::permissions_dialog(c, draft, &self.sessions.mcp, &mut self.warning)
+            && draft.show(c, &self.sessions.mcp)
         {
             menu.permissions = None;
         }

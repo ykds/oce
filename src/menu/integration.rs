@@ -138,7 +138,7 @@ impl Row {
         .on_hover_text(tip);
     }
 }
-fn draw_check(p: &Painter, mid: Pos2, selected: bool, changeable: bool, muted: Color32) {
+pub(super) fn draw_check(p: &Painter, mid: Pos2, selected: bool, changeable: bool, muted: Color32) {
     let check = Rect::from_center_size(mid, Vec2::splat(16.));
     if selected {
         p.rect_filled(check, 5., BLUE);

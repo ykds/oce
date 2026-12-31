@@ -415,7 +415,7 @@ impl App {
             if !session.catalog_ready
                 || session.browsing
                 || session.profile.db.is_empty()
-                || sessions.mcp.enabled(id)
+                || sessions.mcp.registered(id)
             {
                 continue;
             }

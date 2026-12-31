@@ -1,9 +1,12 @@
 //! The stdio process handles MCP framing only. Credentials and driver clients stay in OCE.
+mod ddl;
 mod fields;
 pub mod install;
+mod mongo;
+mod native;
 mod permissions;
-pub use permissions::Permissions;
 use permissions::Policy;
+pub use permissions::{Group, Permissions};
 mod protocol;
 pub(crate) mod query;
 mod write;
@@ -59,6 +62,14 @@ impl Drop for Bridge {
 }
 impl Bridge {
     pub fn enabled(&self, id: &str) -> bool {
+        self.registry
+            .lock()
+            .unwrap()
+            .get(id)
+            .is_some_and(|share| !share.send.is_closed())
+    }
+    // A dropped database stays blocked until the desktop refreshes its catalog.
+    pub fn registered(&self, id: &str) -> bool {
         self.registry.lock().unwrap().contains_key(id)
     }
     pub fn revoke(&mut self, id: &str) {
@@ -150,6 +161,11 @@ impl Bridge {
                             Err(anyhow::anyhow!("请求超过 12 秒。写入可能已执行，请核实后再重试"))
                         }),
                 };
+                if worker.p.db.is_empty() {
+                    recv.close();
+                    let _ = reply.send(result);
+                    break;
+                }
                 let _ = reply.send(result);
             }
         });
@@ -190,6 +206,15 @@ impl Worker {
             .as_object_mut()
             .ok_or_else(|| anyhow::anyhow!("缺少参数"))?;
         a.remove("connection");
+        if name == "oce_mongo" {
+            return self.native_mongo(args["arguments"].take()).await;
+        }
+        if name == "oce_sql" {
+            return self.native_sql(args["arguments"].take()).await;
+        }
+        if name == "oce_ddl" {
+            return self.ddl(args["arguments"].take()).await;
+        }
         if matches!(
             name.as_str(),
             "oce_insert"
@@ -264,13 +289,16 @@ impl Worker {
         ensure!(name == "oce_query", "未知工具");
         self.run(args["arguments"].take()).await
     }
+    fn default_schema(&self) -> &str {
+        match self.p.engine {
+            Postgres => "public",
+            ClickHouse => &self.p.db,
+            _ => "",
+        }
+    }
     fn resolve(&self, schema: &mut String, table: &str) -> Result<()> {
         if schema.is_empty() {
-            *schema = match self.p.engine {
-                Postgres => "public".into(),
-                ClickHouse => self.p.db.clone(),
-                _ => String::new(),
-            };
+            *schema = self.default_schema().into();
         }
         ensure!(
             self.objects.iter().any(|(s, t)| s == schema && t == table),
@@ -295,7 +323,7 @@ impl Worker {
 fn lookup<'a>(map: &'a HashMap<String, Share>, key: &str) -> Result<&'a Share> {
     ensure!(!key.is_empty(), "缺少 connection");
     let is_id = key.len() == 24 && key.bytes().all(|b| b.is_ascii_hexdigit());
-    let mut matches = map.values().filter(|e| {
+    let mut matches = map.values().filter(|e| !e.send.is_closed()).filter(|e| {
         e.id == key || (!is_id && (e.info["alias"] == key || e.info["database"] == key))
     });
     let share = matches
@@ -316,7 +344,9 @@ async fn call(registry: Registry, args: Value, policy: Policy) -> Result<Value> 
     {
         let map = registry.lock().unwrap();
         if args["name"] == "oce_connections" {
-            return Ok(json!({"connections":map.values().map(|e|&e.info).collect::<Vec<_>>()}));
+            return Ok(
+                json!({"connections":map.values().filter(|e| !e.send.is_closed()).map(|e|&e.info).collect::<Vec<_>>()}),
+            );
         }
         let id = args["arguments"]["connection"].as_str().unwrap_or("");
         let share = lookup(&map, id)?;
@@ -357,14 +387,16 @@ mod tests {
     async fn aliases_resolve_only_unambiguous_live_grants() {
         let mut map = HashMap::new();
         for (name, id) in [("dev", "ab"), ("test", "cd")] {
-            let (send, _) = tokio::sync::mpsc::channel(1);
+            let (send, mut recv) = tokio::sync::mpsc::channel(1);
             map.insert(
                 name.to_string(),
                 Share {
                     id: id.repeat(12),
                     info: json!({"database":"app","alias":format!("{name}/app")}),
                     send,
-                    task: tokio::spawn(async {}),
+                    task: tokio::spawn(async move {
+                        recv.recv().await;
+                    }),
                 },
             );
         }

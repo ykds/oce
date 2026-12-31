@@ -41,7 +41,16 @@ OCE_SCHEMA_FIXTURE=1 COLUMN_CHECK=1 node tests/ui.cjs 210,145 702,429 move:1135,
 
 安装与卸载验收在构建 mirror 后执行 `MCP_INSTALL_CHECK=1 node tests/ui.cjs 210,112 55,758 213,528 398,383 398,424 398,465 799,514 799,514 55,758 213,528 398,424 799,514 398,383 398,465 799,514 799,514`。将 `MCP_INSTALL_CHECK=1` 改为 `MCP_INSTALL_CHECK=workspace` 可在新的空测试目录验证注册前后工作区模式保持不变。测试使用独立的 `.tools/sandbox/agents`，通过 Codex CLI 验证注册信息，并检查其他客户端的配置文件。
 
-权限验收使用 `OCE_TEST_DARK=1 MCP_CHECK=permissions node tests/ui.cjs 210,145 55,758 212,492 406,460 406,374 785,554 restart 210,145 55,758 212,492 800,235 785,554`，覆盖新增与批量新增共用授权、拒绝未授权的批量更新和删除、重启及恢复默认。
+MCP 权限验收在独立的 mirror 测试目录运行。测试会写入模拟的旧版权限文件。先核对不改动保存、查看详情、仅关闭建删库、重启、恢复默认与确认前后的工具及实际请求，再分别验证旧版只开结构化新增、结构化 DDL、原生 SQL 结构变更、MongoDB 原生写入的兼容性。
+
+```sh
+MCP_CHECK=groups node tests/ui.cjs 210,145 55,758 212,492 805,646 55,758 212,492 827,240 escape 394,458 805,646 restart 210,145 55,758 212,492 815,144 805,646 693,550 805,646 768,550 restart 210,145
+for mode in permissions ddl sql mongo; do
+  OCE_TEST_DARK=1 MCP_CHECK="$mode" node tests/ui.cjs 210,145 restart 210,145 restart 210,145 restart 210,145
+done
+```
+
+以上使用 ClickHouse 模拟服务，检查请求、工具发现与拒绝路径。真实命令另见隔离测试 `live_native_sql` 和 `live_native_mongo`。
 
 TDengine 目录分页验收使用 `TD_CHECK=1 TD_CATALOG_CHECK=1 node tests/ui.cjs 210,145 1010,205 1010,205`，确认先验证连接并读取超级表，点击「加载普通表和子表」后才请求首批 200 张表，再点「加载更多」读取下一批。
 

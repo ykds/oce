@@ -2,6 +2,7 @@ const {chromium}=require("playwright"),fs=require('node:fs'),{spawn}=require('no
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 (async()=>{
  fs.mkdirSync(".tools/sandbox",{recursive:true});
+ if(process.env.MCP_CHECK)require("./mcp.cjs").seed(0);
  const favoritesFile=".tools/sandbox/favorites.json";
  if(process.env.FAVORITES_CHECK||process.env.QUICK_FAVORITES)assert(!fs.existsSync(favoritesFile),"use a clean favorites fixture");
  if(process.env.MCP_CHECK){
@@ -194,6 +195,7 @@ const wait=ms=>new Promise(r=>setTimeout(r,ms));
  fs.writeFileSync(".tools/action","quit");
  for(let j=0;j<100&&app.exitCode===null;j++)await wait(100);
  assert.equal(app.exitCode,0);
+ if(process.env.MCP_CHECK)require("./mcp.cjs").seed(i);
  app=spawn("target/debug/oce",[],{stdio:"inherit",env:{...process.env,NO_PROXY:bypass,no_proxy:bypass}});
  await page.evaluate(()=>draw("capture"));
  }else if(i){if(["fixture","invalid","narrow","close-window"].includes(arg)){await page.evaluate(arg=>window.pending=draw(arg),arg)}else if(arg==="escape"){await page.keyboard.press("Escape")}else if(arg==="enter"){await page.keyboard.press("Enter")}else if(arg==="scroll"||arg==="horizontal"){await page.mouse.move(480,560);await page.evaluate(()=>window.pending=null);await page.mouse.wheel(...(arg==="horizontal"?[480,0]:[0,480]));await page.waitForFunction(()=>!!window.pending)}else if(arg.startsWith("right:")){await page.mouse.click(...arg.slice(6).split(",").map(Number),{button:"right"})}else if(arg.startsWith("double:")){await page.evaluate(()=>window.double=true);await page.mouse.dblclick(...arg.slice(7).split(",").map(Number));await page.evaluate(()=>window.double=false)}else await page.mouse.click(...arg.split(",").map(Number));await page.evaluate(()=>window.pending)}

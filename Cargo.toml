@@ -1,6 +1,6 @@
 [package]
 name = "oce"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 
 [dependencies]
@@ -18,7 +18,7 @@ native-tls = "0.2"
 mongodb = "3.2"
 reqwest = {version="0.12",features=["stream","json"]}
 serde = {version="1",features=["derive"]}
-serde_json = {version="1", features=["arbitrary_precision"]}
+serde_json = {version="1", features=["arbitrary_precision","preserve_order"]}
 security-framework = "3"
 ring = "0.17.14"
 zeroize = "1"
@@ -26,6 +26,7 @@ anyhow = "1"
 libc = "0.2"
 taos = {version="0.12",default-features=false,features=["ws-rustls"]}
 image = {version="0.25",default-features=false,features=["png"]}
+sqlparser = { version = "0.64.0", features = ["visitor"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = {version="0.6.5", optional=true}
 objc2-app-kit = {version="0.3.2", optional=true, default-features=false, features=["NSApplication","NSWindow","NSAppearance","NSResponder","NSViewController","NSTitlebarAccessoryViewController"]}

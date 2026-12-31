@@ -35,6 +35,23 @@ async fn respond(mut stream: TcpStream, tx: mpsc::UnboundedSender<(u16, Document
             } else {
                 doc! {"ok":1.0,"cursor":{"id":0i64,"ns":"app.devices","firstBatch":[{"n":1},{"n":2}]}}
             }
+        } else if [
+            "create",
+            "drop",
+            "createIndexes",
+            "dropIndexes",
+            "dropDatabase",
+        ]
+        .iter()
+        .any(|key| msg.contains_key(key))
+        {
+            let fail = msg.get_str("drop") == Ok("blocked");
+            tx.send((stream.peer_addr().unwrap().port(), msg)).unwrap();
+            if fail {
+                doc! {"ok":0.0,"errmsg":"fixture denied","code":13}
+            } else {
+                doc! {"ok":1.0}
+            }
         } else {
             let mut hello = doc! {"ok":1.0,"ismaster":true,"isWritablePrimary":true,"minWireVersion":0,"maxWireVersion":17,
             "maxBsonObjectSize":16777216,"maxMessageSizeBytes":48000000,"maxWriteBatchSize":100000};
@@ -131,4 +148,151 @@ async fn exercise_driver(replica: bool) {
     assert_eq!(pipeline[0].as_document().unwrap(), &doc! {"$limit":8});
     assert!(pipeline[1].to_string().contains("$objectToArray"));
     assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn ddl_mongo_commands_update_only_confirmed_catalog_entries() -> Result<()> {
+    use crate::mcp::{Permissions, Policy, Worker};
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mut p = MongoDB.new_profile();
+    p.host = "127.0.0.1".into();
+    p.port = listener.local_addr()?.port();
+    p.db = "app".into();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((s, _)) = listener.accept().await {
+            tokio::spawn(respond(s, tx.clone(), false));
+        }
+    });
+    let mut worker = Worker {
+        p,
+        policy: Policy::for_tests(Permissions {
+            ddl: true,
+            ..Default::default()
+        }),
+        objects: vec![("".into(), "blocked".into())],
+        driver: None,
+        fields: Default::default(),
+    };
+    let request = |args| json!({"name":"oce_ddl","arguments":args});
+    let describe = json!({"name":"oce_describe","arguments":{"table":"events"}});
+    for (args, expected) in [
+        (
+            json!({"action":"create_table","table":"events"}),
+            doc! {"create":"events"},
+        ),
+        (
+            json!({"action":"create_index","table":"events","index":"ix","fields":["ts","site"],"unique":true}),
+            doc! {"createIndexes":"events","indexes":[{"key":{"ts":1,"site":1},"name":"ix","unique":true}]},
+        ),
+        (
+            json!({"action":"drop_index","table":"events","index":"ix"}),
+            doc! {"dropIndexes":"events","index":"ix"},
+        ),
+        (
+            json!({"action":"drop_table","table":"events"}),
+            doc! {"drop":"events"},
+        ),
+    ] {
+        worker.dispatch(request(args)).await?;
+        let (_, msg) = rx.recv().await.unwrap();
+        assert_eq!(msg.get_str("$db")?, "app");
+        for (k, v) in expected {
+            assert_eq!(msg.get(&k), Some(&v));
+        }
+        if !msg.contains_key("drop") {
+            for cached in [false, true] {
+                assert_eq!(worker.dispatch(describe.clone()).await?["cached"], cached);
+            }
+            assert!(rx.recv().await.unwrap().1.contains_key("aggregate"));
+        }
+    }
+    assert!(worker.dispatch(describe).await.is_err());
+    assert!(
+        worker
+            .dispatch(request(json!({"action":"drop_table","table":"blocked"})))
+            .await
+            .is_err()
+    );
+    assert_eq!(rx.recv().await.unwrap().1.get_str("drop")?, "blocked");
+    assert_eq!(worker.objects, vec![(String::new(), "blocked".to_owned())]);
+    for action in ["truncate_table", "alter_table"] {
+        assert!(
+            worker
+                .dispatch(request(json!({"action":action,"table":"blocked"})))
+                .await
+                .is_err()
+        );
+    }
+    assert!(rx.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_mongo_driver_receives_current_db_and_ordered_bson() -> Result<()> {
+    use crate::mcp::{Permissions, Policy, Worker};
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mut p = MongoDB.new_profile();
+    p.host = "127.0.0.1".into();
+    p.port = listener.local_addr()?.port();
+    p.db = "app".into();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((s, _)) = listener.accept().await {
+            tokio::spawn(respond(s, tx.clone(), false));
+        }
+    });
+    let mut perms = serde_json::to_value(Permissions::default())?;
+    perms["mongo_query"] = json!(true);
+    let mut w = Worker {
+        p,
+        policy: Policy::for_tests(serde_json::from_value(perms.clone())?),
+        objects: vec![("".into(), "devices".into())],
+        driver: None,
+        fields: Default::default(),
+    };
+    let req = |command: Value| json!({"name":"oce_mongo","arguments":{"connection":"app","command":command}});
+    let index = json!({"indexes":[{"name":"ix","key":{"z":1,"a":-1},"partialFilterExpression":{"id":{"$exists":true}}}],"createIndexes":"devices"});
+    assert!(w.dispatch(req(index.clone())).await.is_err());
+    assert!(w.driver.is_none());
+    let r = w
+        .dispatch(req(
+            json!({"pipeline":[{"$sort":{"z":1,"a":-1}}],"aggregate":"devices"}),
+        ))
+        .await?;
+    assert_eq!(r, json!({"documents":[{"n":1},{"n":2}],"more":false}));
+    let (_, msg) = rx.recv().await.unwrap();
+    assert_eq!(msg.keys().next().unwrap(), "aggregate");
+    assert_eq!(msg.get_str("$db")?, "app");
+    assert_eq!(
+        msg.get_array("pipeline")?[0]
+            .as_document()
+            .unwrap()
+            .get_document("$sort")?
+            .keys()
+            .next()
+            .unwrap(),
+        "z"
+    );
+    perms["mongo_query"] = json!(false);
+    perms["mongo_ddl"] = json!(true);
+    w.policy = Policy::for_tests(serde_json::from_value(perms)?);
+    w.dispatch(req(index)).await?;
+    let (_, msg) = rx.recv().await.unwrap();
+    assert_eq!(msg.keys().next().unwrap(), "createIndexes");
+    assert_eq!(
+        msg.get_array("indexes")?[0]
+            .as_document()
+            .unwrap()
+            .get_document("key")?
+            .keys()
+            .next()
+            .unwrap(),
+        "z"
+    );
+    w.dispatch(req(json!({"create":"events"}))).await?;
+    assert!(w.objects.iter().any(|(_, t)| t == "events"));
+    w.dispatch(req(json!({"drop":"events"}))).await?;
+    assert!(!w.objects.iter().any(|(_, t)| t == "events"));
+    Ok(())
 }
